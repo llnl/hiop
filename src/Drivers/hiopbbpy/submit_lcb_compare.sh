@@ -13,7 +13,7 @@ problem=$1; nsamples=$2; boiter=$3
 case "$problem" in
   Branin) fixed_nx=2 ;;
   Hartmann|HartmannLike) fixed_nx=6 ;;
-  Shekel) fixed_nx=4 ;;
+  Shekel|TiltedPeriodicTrend) fixed_nx=4 ;;
   SparseActive) fixed_nx=10 ;;
   QuadraticShift|Periodic|Michalewicz) fixed_nx=0 ;;
   *) echo "Unknown problem: $problem" >&2; exit 2 ;;

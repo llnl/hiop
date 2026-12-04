@@ -4,6 +4,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from hiopbbpy.problems import Problem, BraninProblem
+from hiopbbpy.problems.TiltedPeriodicTrendProblem import TiltedPeriodicTrendProblem
 from hiopbbpy.surrogate_modeling import smtKRG
 from hiopbbpy.opt import BnBAlgorithm, BOAlgorithm, LCBacquisition, EIacquisition
 from hiopbbpy.utils import MPIEvaluator
@@ -261,8 +262,13 @@ if __name__ == "__main__":
   parser.add_argument("--bnb_warmstart_nodes", type=int, default=1, help="max number of BnB nodes the warmstart partition should have")
   parser.add_argument("--diagnostics", action=argparse.BooleanOptionalAction, type=bool, default=False, help="build and print diagnostics")
   parser.add_argument("--bnb_compare", action=argparse.BooleanOptionalAction, type=bool, default=False, help="compare BnB with multistart at each BO iteration")
-  parser.add_argument("--bnb_compare_file", type=Path, default=None,
-                      help="write one CSV row per LCB comparison (new file)")
+  parser.add_argument("--bnb_compare_file", type=Path, default=None, help="write one CSV row per LCB comparison (new file)")
+
+  parser.add_argument("--tilted_q", type=float, default=0.25)
+  parser.add_argument("--tilted_theta", type=float, default=1.0)
+  parser.add_argument("--tilted_c", type=float, default=0.15)
+  parser.add_argument("--tilted_delta", type=float, default=0.01)
+  parser.add_argument("--tilted_eta", type=float, default=None)
   args = parser.parse_args()
   if args.bnb_compare_file is not None and (not args.bnb_compare or args.bnb):
     parser.error("--bnb_compare_file requires --bnb_compare --no-bnb")
@@ -331,13 +337,15 @@ if __name__ == "__main__":
 
   acquisition_type = 'LCB' 
   BnB = args.bnb
-  assert problem_name in ["QuadraticShift", "Periodic", "Michalewicz", "Branin", "Hartmann", "HartmannLike", "Shekel", "SparseActive"], "unrecognized problem name"
+  assert problem_name in ["QuadraticShift", "Periodic", "Michalewicz", "Branin", "Hartmann", "HartmannLike", "Shekel", "SparseActive", "TiltedPeriodicTrend"], "unrecognized problem name"
   
   if problem_name == "QuadraticShift":
     c = 0.5 * np.ones(nx) #np.linspace(0.25, 0.75, num=nx)
     problem = QuadraticShift(ndim=nx, c=c)
   elif problem_name == "Periodic":
     problem = PeriodicObjective(ndim=nx)
+  elif problem_name == "TiltedPeriodicTrend":
+    problem = TiltedPeriodicTrendProblem(ndim=nx, q=args.tilted_q, theta=args.tilted_theta, c=args.tilted_c, delta=args.tilted_delta, eta=args.tilted_eta)    
   elif problem_name == "Michalewicz":
     problem = MichalewiczObjective(ndim=nx)
   elif problem_name == "Branin":
