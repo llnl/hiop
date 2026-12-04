@@ -8,8 +8,10 @@ from hiopbbpy.surrogate_modeling import smtKRG
 from hiopbbpy.opt import BnBAlgorithm, BOAlgorithm, LCBacquisition, EIacquisition
 from hiopbbpy.utils import MPIEvaluator
 import argparse
+import csv
+import json
 import random
-import time as time      
+import time as time
 from pathlib import Path
 
 class QuadraticShift(Problem):
@@ -259,8 +261,11 @@ if __name__ == "__main__":
   parser.add_argument("--bnb_warmstart_nodes", type=int, default=1, help="max number of BnB nodes the warmstart partition should have")
   parser.add_argument("--diagnostics", action=argparse.BooleanOptionalAction, type=bool, default=False, help="build and print diagnostics")
   parser.add_argument("--bnb_compare", action=argparse.BooleanOptionalAction, type=bool, default=False, help="compare BnB with multistart at each BO iteration")
+  parser.add_argument("--bnb_compare_file", type=Path, default=None,
+                      help="write one CSV row per LCB comparison (new file)")
   args = parser.parse_args()
-
+  if args.bnb_compare_file is not None and (not args.bnb_compare or args.bnb):
+    parser.error("--bnb_compare_file requires --bnb_compare --no-bnb")
   executor = None
   if args.mpimode:
     # for MPI mode the number of workers will be MPI_COMM_WORLD.Get_size()-1
@@ -451,7 +456,34 @@ if __name__ == "__main__":
     options['compare_bnb'] = True
     options['bnb_compare_options'] = bnb_solver_options.copy()
     options['bnb_compare_options']['bnb_warmstart'] = False
-    
+  if args.bnb_compare_file is not None:
+    path = args.bnb_compare_file
+    metadata = dict(problem=problem_name, nx=nx, nsamples=n_samples,
+                    maxboiter=boiter, kernel=gp_kernel, seed=randseed,
+                    nretraingp=args.nretraingp, n_start=options.get("n_start", 10),
+                    beta=beta, optmode=args.optmode, bnbtol=bnbtol,
+                    relbnbtol=relbnbtol, bnbmaxiter=bnbmaxiter,
+                    bnbmaxtime=bnbmaxtime, num_workers=args.num_workers)
+    fields = list(metadata) + ["iteration", "ntrain", "x_ms", "x_bnb",
+        "lcb_ms", "lcb_bnb", "lcb_lb", "bnb_lub", "ms_bnb_gap",
+        "ms_global_gap_ub", "bnb_gap", "bnb_certified", "bnb_has_incumbent",
+        "ms_feasible", "bnb_feasible", "bnb_stop_reason", "bnb_num_branches",
+        "ms_time", "ms_n_success", "bnb_time", "bnb_walltime", "error"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Exclusive creation prevents accidental overwrite of another run.
+    with path.open("x", newline="", encoding="utf-8") as f:
+      csv.DictWriter(f, fieldnames=fields).writeheader()
+
+    def write_comparison(info):
+      row = {**metadata, **info}
+      for key in ("x_ms", "x_bnb"):
+        if key in row:
+          row[key] = json.dumps(np.asarray(row[key]).tolist())
+      # Closing after each row flushes the completed comparison to disk.
+      with path.open("a", newline="", encoding="utf-8") as f:
+        csv.DictWriter(f, fieldnames=fields).writerow(row)
+
+    options["bnb_compare_callback"] = write_comparison
   start_time = time.perf_counter()
   bo = BOAlgorithm(problem, gp_model, x_train, y_train, options=options)
   bo.optimize()

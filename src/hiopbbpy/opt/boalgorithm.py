@@ -6,6 +6,7 @@ Authors:    Tucker Hartland <hartland1@llnl.gov>
 """
 
 import numpy as np
+from time import perf_counter
 from numpy.random import uniform
 from scipy.stats import qmc
 from scipy.optimize import minimize
@@ -355,6 +356,7 @@ class BOAlgorithm(BOAlgorithmBase):
     self.compare_bnb = options.get("compare_bnb", False)
     self.bnb_compare_options = dict(options.get("bnb_compare_options", {}))
     self.bnb_compare_hist = []
+    self.bnb_compare_callback = options.get("bnb_compare_callback")
 
     if self.compare_bnb:
       if self.opt_solver == "BnB" or self.acquisition_type != "LCB":
@@ -462,34 +464,56 @@ class BOAlgorithm(BOAlgorithmBase):
 
     self.logger.info(self.gpsurrogate.cov_cond_info())
 
-  def _compare_lcb_with_bnb(self, acqf, x_ms, BOit):
+  def _record_bnb_comparison(self, info):
+    self.bnb_compare_hist.append(info)
+    if self.bnb_compare_callback is not None:
+      self.bnb_compare_callback(info)
+
+  def _compare_lcb_with_bnb(self, acqf, x_ms, BOit, ms_time, ms_n_success):
     x_ms = np.asarray(x_ms, dtype=float).reshape(-1)
     lcb_ms = float(acqf.scalar_evaluate(x_ms))
+    bounds = np.asarray(self.gpsurrogate.xlimits, dtype=float)
+    lo, hi = bounds[:, 0], bounds[:, 1]
+    box_tol = 1.e-8 * np.maximum(1.0, hi - lo)
+
+    def feasible(x):
+      return bool(x.shape == lo.shape and np.all(np.isfinite(x))
+                  and np.all(x >= lo - box_tol) and np.all(x <= hi + box_tol))
+
+    info = {"iteration": BOit + 1, "ntrain": len(self.gpsurrogate.training_x),
+            "x_ms": x_ms.copy(), "lcb_ms": lcb_ms, "ms_time": ms_time,
+            "ms_n_success": ms_n_success, "ms_feasible": feasible(x_ms)}
 
     # Independent BnB solve on the exact same acquisition function.
     bnb_options = dict(self.bnb_compare_options)
     bnb_options["bnb_warmstart"] = False
-
-    # Avoid perturbing the NumPy global random stream of the BO run.
     rng_state = np.random.get_state()
+    t0 = perf_counter()
     try:
       bnb = BnBAlgorithm(acqf, options=bnb_options, BOit=BOit)
       bnb.initialize()
       x_bnb = np.asarray(bnb.optimize(), dtype=float).reshape(-1)
+      lcb_bnb = float(acqf.scalar_evaluate(x_bnb))
+      lcb_lb = float(bnb.LLB)
+      info.update(x_bnb=x_bnb.copy(), lcb_bnb=lcb_bnb, lcb_lb=lcb_lb,
+                  bnb_lub=float(bnb.LUB),
+                  bnb_has_incumbent=bnb.leaf_partition.incumbent_x is not None,
+                  bnb_feasible=feasible(x_bnb), ms_bnb_gap=lcb_ms-lcb_bnb,
+                  ms_global_gap_ub=lcb_ms-lcb_lb, bnb_gap=bnb.final_gap,
+                  bnb_certified=bnb.certified, bnb_stop_reason=bnb.stop_reason,
+                  bnb_num_branches=bnb.num_branches, bnb_time=bnb.elapsed_bnb_time,
+                  bnb_walltime=perf_counter()-t0)
+    except Exception as exc:
+      # Preserve the failed attempt in the CSV, but do not hide the exception.
+      info.update(bnb_certified=False, bnb_stop_reason="exception",
+                  bnb_walltime=perf_counter()-t0,
+                  error=f"{type(exc).__name__}: {exc}")
+      self._record_bnb_comparison(info)
+      raise
     finally:
       np.random.set_state(rng_state)
 
-    lcb_bnb = float(acqf.scalar_evaluate(x_bnb))
-    lcb_lb = float(bnb.LLB)
-
-    info = {"iteration": BOit + 1, "ntrain": len(self.gpsurrogate.training_x), "x_ms": x_ms.copy(),
-            "x_bnb": x_bnb.copy(), "lcb_ms": lcb_ms, "lcb_bnb": lcb_bnb, "lcb_lb": lcb_lb,
-            "ms_bnb_gap": lcb_ms - lcb_bnb, "ms_global_gap_ub": lcb_ms - lcb_lb, "bnb_gap": bnb.final_gap,
-            "bnb_certified": bnb.certified, "bnb_stop_reason": bnb.stop_reason, "bnb_num_branches": bnb.num_branches,
-            "bnb_time": bnb.elapsed_bnb_time}
-
-    self.bnb_compare_hist.append(info)
-
+    self._record_bnb_comparison(info)
     self.logger.scalars(f"LCB comparison: MS={lcb_ms:.10e} "
                         f"BnB={lcb_bnb:.10e} LB={lcb_lb:.10e} "
                         f"MS-BnB={info['ms_bnb_gap']:.6e} "
@@ -504,7 +528,7 @@ class BOAlgorithm(BOAlgorithmBase):
   # Method to find the best next sampling point via optimizing the acquisition function
   def _find_best_point(self, x_train, y_train, x0 = None, BOit=0):
     self.logger.info(f"Start finding the best sampling point:")
-
+    ms_t0 = perf_counter()
     if self.acquisition_type == "LCB":
       acqf = LCBacquisition(self.gpsurrogate, beta=self.LCB_beta)
     elif self.acquisition_type == "EI":
@@ -550,11 +574,11 @@ class BOAlgorithm(BOAlgorithmBase):
     self.logger.scalars(f"  Acquisition optimization finished with {len(y_all)} successes, {n_failures} failures")
     self.logger.scalars(f"  Acquisition values: min = {y_min:.4e}, mean = {y_mean:.4e}, max = {y_max:.4e}")
     self.logger.debug(f"Estimated optimal point x: {best_xopt}")
-
     if self.compare_bnb:
-      self._compare_lcb_with_bnb(acqf, best_xopt, BOit)
+      self._compare_lcb_with_bnb(acqf, best_xopt, BOit,
+                                 perf_counter()-ms_t0, len(y_all))
       self.logger.info(f"Comparison with BnB ended")
-    
+
     return best_xopt
   
   def _get_virtual_point(self, x):
