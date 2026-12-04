@@ -444,21 +444,13 @@ if __name__ == "__main__":
 
   options['executor'] = executor
   options['obj_evaluator'] = MPIEvaluator(function_mode=True, executor=executor, task_name="BO_OBJ", profiling=False)
-  options['opt_evaluator'] = MPIEvaluator(function_mode=True, executor=executor, task_name="BO_OPT", profiling=False)
+  options['opt_evaluator'] = MPIEvaluator(function_mode=False, executor=executor, task_name="BO_OPT", profiling=False)
   
   if args.bnb_compare:
     options['batch_size'] = 1
-    #"n_start": 10, "nretraingp": 1,
-    ## Multistart drives the BO iterations
-    #"opt_solver": "SLSQP",
-    #"solver_options": {"maxiter": 200, "tol": 1.e-8,},
-          
-    # BnB is used only for comparison
     options['compare_bnb'] = True
-    options['bnb_compare_options'] =  {"abs_tol": 1.e-6, "rel_tol": 1.e-6, "max_iter": 20000,
-                                       "max_bnbtime": bnbmaxtime, "opt_mode": args.optmode, "acqf_ub_solver": "IPOPT",
-                                       "random_seed": randseed}
-    options["bnb_compare_options"]["executor"] = executor
+    options['bnb_compare_options'] = bnb_solver_options.copy()
+    options['bnb_compare_options']['bnb_warmstart'] = False
     
   start_time = time.perf_counter()
   bo = BOAlgorithm(problem, gp_model, x_train, y_train, options=options)
