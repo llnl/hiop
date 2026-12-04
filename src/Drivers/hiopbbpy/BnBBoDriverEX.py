@@ -342,6 +342,7 @@ if __name__ == "__main__":
       'acqf_ub_solver': 'IPOPT',
       'min_diameter': 0.001,
       'random_seed': randseed,
+      'bnb_warmstart': bnbwarmstart,
   }
   if problem.name == "Michalewicz":
     bnb_solver_options['min_diameter'] *= np.pi
@@ -353,7 +354,7 @@ if __name__ == "__main__":
       'bo_maxiter' : boiter, 
       'batch_size' : batch_size,
       'opt_solver' : 'SLSQP',
-      'BnBWarmStart' : bnbwarmstart,
+      'bnb_warmstart' : bnbwarmstart,
   }
   if BnB:
     options['opt_solver'] = 'BnB'
