@@ -420,7 +420,10 @@ class BOAlgorithm(BOAlgorithmBase):
     self.logger.info(f"Logger level: {logger_level}")
 
   # Method to train the GP model
-  def _train_surrogate(self, x_train, y_train, *, full_retrain, preserve_prior=False):
+  def _train_surrogate(self, x_train, y_train, *, 
+                       full_retrain, 
+                       preserve_covariance_hyperparameters=False,
+                       preserve_prior_mean=False):
     self.logger.debug(f"Training surrogate model with {x_train.shape[0]} samples...")
     theta_bounds = None
 
@@ -432,12 +435,17 @@ class BOAlgorithm(BOAlgorithmBase):
       theta_bounds = smt_theta_bounds(S=x_train.shape[0], N=x_train.shape[1], corr=corr, pow_exp_power=power)
       self.logger.info(f"Full GP retrain: S={x_train.shape[0]}, theta_bounds={theta_bounds}")
     else:
-      msg = "Fixed-prior GP refit" if preserve_prior else "Fixed-theta GP refit"
+      if preserve_covariance_hyperparameters:
+        msg = "Fixed-covairance-and-mean GP refit" if preserve_prior_mean else "Fixed-covariance GP refit"
+      else:
+        msg = "Fixed-theta GP refit"
       self.logger.debug(msg)      
 
 
     self.gpsurrogate.train(x_train, y_train, optimize_theta=full_retrain,
-                           theta_bounds=theta_bounds, preserve_prior=preserve_prior)
+                           theta_bounds=theta_bounds, 
+                           preserve_covariance_hyperparameters=preserve_covariance_hyperparameters,
+                           preserve_prior_mean=preserve_prior_mean)
     self.logger.debug("Surrogate training complete.")
 
     self.logger.info(self.gpsurrogate.cov_cond_info())
@@ -844,7 +852,6 @@ class BOAlgorithm(BOAlgorithmBase):
       # Full theta optimization after each nretrainGP completed iterations.
       full_retrain = (i + 1) % self.nretraingp == 0
       next_transfer = None
-      #self._train_surrogate(x_train, y_train, full_retrain=full_retrain)
 
       if(self.bnb_affordable_lcb_transfer and self.bnb_warm_start and not full_retrain):
         try:
@@ -854,7 +861,8 @@ class BOAlgorithm(BOAlgorithmBase):
           self.logger.info(f"Affordable LCB transfer unavailable; bounds will be recomputed: {error}")
 
       self._train_surrogate(x_train, y_train, full_retrain=full_retrain,
-                            preserve_prior=(next_transfer is not None))
+                            preserve_covariance_hyperparameters=(next_transfer is not None),
+                            preserve_prior_mean=False)
       theta_physical = self.gpsurrogate.get_physical_theta()
       beta_physical = self.gpsurrogate.get_physical_beta()
       self.logger.info(f"Physical theta: {theta_physical}")

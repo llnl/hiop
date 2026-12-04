@@ -91,36 +91,43 @@ class smtKRG(GaussianProcess):
 
 
   def train(self, x, y, *, optimize_theta=True, theta_bounds=None,
-            preserve_prior=False):
+            preserve_covariance_hyperparameters=False,
+            preserve_prior_mean=False):
     """
     Refit the GP.
   
-    preserve_prior=True keeps:
-      * the kernel in physical x coordinates,
-      * the physical process variance sigma2,
-      * the nugget,
-      * the physical prior mean (constant regression).
-  
-    C is recomputed using the enlarged dataset.
-    beta is adjusted to preserve the physical prior mean.
-    gamma is recomputed consistently with the fixed beta.
-  
-    Note: SMT's predictive variance still requires a separate
-    modification to represent a GP with a known fixed mean.
+    preserve_covariance_hyperparameters=True preserves:
+      * kernel parameters in physical input coordinates,
+      * physical process variance sigma2,
+      * nugget.
+
+    The regression mean is re-estimated unless preserve_prior_mean=True
+
+    preserve_prior_mean=True additionally preserves the physical
+    constant regression mean
+
+    The correlation matrix and posterior coefficients are 
+    recomputed using the updated training data.
+
+    Note: Fixed-mean predictive variance is not yet implemented
+    consistently in SMT.
     """
   
     if theta_bounds is not None and not optimize_theta:
       raise ValueError("Changing theta bounds requires theta optimization")
   
-    if preserve_prior and optimize_theta:
-      raise ValueError("preserve_prior and optimize_theta are mutually exclusive")
+    if preserve_covariance_hyperparameters and optimize_theta:
+      raise ValueError("preserve_covariance_hyperparameters and optimize_theta are mutually exclusive")
   
-    if preserve_prior and not self.trained:
-      raise ValueError("A previous fit is required for preserve_prior=True")
+    if preserve_covariance_hyperparameters and not self.trained:
+      raise ValueError("A previous fit is required to preserve covariance hyperparameters")
+
+    if preserve_prior_mean and not preserve_covariance_hyperparameters:
+      raise ValueError("preserve_prior_mean=True requires preserve_covariance_hyperparameters=True")
   
     sm = self.surrogatesmt
   
-    if preserve_prior and sm.options["poly"] != "constant":
+    if preserve_prior_mean and sm.options["poly"] != "constant":
       raise NotImplementedError(
         "Fixed physical prior mean currently requires constant regression"
       )
@@ -143,7 +150,7 @@ class smtKRG(GaussianProcess):
     fixed_beta_physical = None
     restore_bounds = False
   
-    if preserve_prior:
+    if preserve_covariance_hyperparameters:
   
       # --------------------------------------------------
       # Preserve physical correlation parameters
@@ -192,26 +199,27 @@ class smtKRG(GaussianProcess):
       ).copy()
   
       # --------------------------------------------------
-      # Preserve physical prior mean
+      # Optionally preserve physical prior mean
       # --------------------------------------------------
   
       # Capture the mean from the previous fitted model.
       # For repeated preserve_prior calls, this remains
       # invariant up to floating-point roundoff.
   
-      old_beta = float(
-        np.asarray(sm.optimal_par["beta"]).item()
-      )
+      if preserve_prior_mean:
+        old_beta = float(
+          np.asarray(sm.optimal_par["beta"]).item()
+        )
   
-      old_y_mean = float(
-        np.asarray(sm.y_mean).item()
-      )
+        old_y_mean = float(
+          np.asarray(sm.y_mean).item()
+        )
   
-      old_y_std = float(
-        np.asarray(sm.y_std).item()
-      )
+        old_y_std = float(
+          np.asarray(sm.y_std).item()
+        )
   
-      fixed_beta_physical = old_y_mean + old_y_std * old_beta
+        fixed_beta_physical = old_y_mean + old_y_std * old_beta
   
       # --------------------------------------------------
       # Temporarily expand theta bounds for NoOp
@@ -266,7 +274,7 @@ class smtKRG(GaussianProcess):
       sm.set_training_values(x, y)
       sm.train()
   
-      if preserve_prior:
+      if preserve_covariance_hyperparameters:
   
         if not np.allclose(
           sm.optimal_theta, theta0,
@@ -285,65 +293,65 @@ class smtKRG(GaussianProcess):
         ).copy()
   
         # ----------------------------------------------
-        # Preserve physical prior mean
+        # Optionally preserve the physical regression mean
         # ----------------------------------------------
-  
-        y_mean = float(
-          np.asarray(sm.y_mean).item()
-        )
-  
-        y_std = float(
-          np.asarray(sm.y_std).item()
-        )
-  
-        if y_std <= 0.0:
-          raise RuntimeError("Invalid SMT output scaling")
-  
-        beta_fixed = np.array([
-          [(fixed_beta_physical - y_mean) / y_std]
-        ])
-  
-        # ----------------------------------------------
-        # Recompute gamma using fixed beta
-        # ----------------------------------------------
-  
-        y_normalized = (
-          np.asarray(y, dtype=float).reshape(-1, 1)
-          - y_mean
-        ) / y_std
-  
-        rho = y_normalized - beta_fixed.item()
-  
-        C = sm.optimal_par["C"]
-  
-        z = solve_triangular(
-          C, rho, lower=True
-        )
-  
-        gamma_fixed = solve_triangular(
-          C.T, z, lower=False
-        )
-  
-        # Update SMT predictor coefficients.
-  
-        sm.optimal_par["beta"] = beta_fixed
-        sm.optimal_par["gamma"] = gamma_fixed
-  
-        # Verify preservation of physical mean.
-  
-        beta_physical_new = (
-          y_mean + y_std * beta_fixed.item()
-        )
-  
-        if not np.isclose(
-          beta_physical_new,
-          fixed_beta_physical,
-          rtol=1e-12,
-          atol=1e-12
-        ):
-          raise RuntimeError(
-            "Failed to preserve physical prior mean"
+        if preserve_prior_mean:
+          y_mean = float(
+            np.asarray(sm.y_mean).item()
           )
+  
+          y_std = float(
+            np.asarray(sm.y_std).item()
+          )
+  
+          if y_std <= 0.0:
+            raise RuntimeError("Invalid SMT output scaling")
+  
+          beta_fixed = np.array([
+            [(fixed_beta_physical - y_mean) / y_std]
+          ])
+  
+          # ----------------------------------------------
+          # Recompute gamma using fixed beta
+          # ----------------------------------------------
+  
+          y_normalized = (
+            np.asarray(y, dtype=float).reshape(-1, 1)
+            - y_mean
+          ) / y_std
+  
+          rho = y_normalized - beta_fixed.item()
+  
+          C = sm.optimal_par["C"]
+  
+          z = solve_triangular(
+            C, rho, lower=True
+          )
+  
+          gamma_fixed = solve_triangular(
+            C.T, z, lower=False
+          )
+  
+          # Update SMT predictor coefficients.
+  
+          sm.optimal_par["beta"] = beta_fixed
+          sm.optimal_par["gamma"] = gamma_fixed
+  
+          # Verify preservation of physical mean.
+  
+          beta_physical_new = (
+            y_mean + y_std * beta_fixed.item()
+          )
+  
+          if not np.isclose(
+            beta_physical_new,
+            fixed_beta_physical,
+            rtol=1e-12,
+            atol=1e-12
+          ):
+            raise RuntimeError(
+              "Failed to preserve physical prior mean"
+            )
   
       self.trained = True
   
