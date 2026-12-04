@@ -239,6 +239,7 @@ class BOAlgorithmBase:
     self.y_opt = None             # Best objective value (BO + feasible initial training points)
     self.x_evaluated = None       # points at which true function was evaluated
     self.y_evaluated = None       # evaluated values for the above
+    self.best_y_nobj_eval_pairs = [] # set of (best_y, total # of black-box obj evaluations) pairs 
     self.logger = Logger()        # logger
     self.bnb_num_branch_hist = [] # number of BnB branches visited per BO iter
 
@@ -256,6 +257,10 @@ class BOAlgorithmBase:
 
   def getEvaluationArchive(self):
     return (np.array(self.x_evaluated, copy=True), np.array(self.y_evaluated, copy=True))
+
+  def getNTotalObjectiveEvaluations(self):
+    return len(self.y_evaluated)
+
   # Method to perform Bayesian optimization
   def optimize(self, fun):
     raise NotImplementedError("Child class of hiopEGO should implement method optimize")
@@ -288,6 +293,7 @@ class BOAlgorithm(BOAlgorithmBase):
     assert xtrain.ndim == 2, "xtrain must be a (n, d) array"
     self.setTrainingData(xtrain, ytrain)
     self.init_ntrain = len(ytrain)
+    self.best_y_nobj_eval_pairs.append([self.init_ntrain, min(ytrain[:,0])])
     self.prob = prob
     self.gpsurrogate = gpsurrogate
     self.bounds = self.gpsurrogate.get_bounds()
@@ -398,8 +404,11 @@ class BOAlgorithm(BOAlgorithmBase):
       
     self.logger.info(f"Problem name: {prob.name}")
     self.logger.info(f"Max BO iter: {self.bo_maxiter}")
-    self.logger.info(f"Optimizing acquisition ({self.acquisition_type}) "
-                     f"with {self.n_start} random initial points")
+    self.logger.info(f"Optimizing acquisition ({self.acquisition_type}) ")
+    if self.opt_solver != "BnB":
+      self.logger.info(f"Acquisition function optimization via multistart local search with {self.n_start} random initial points")
+    else:
+      self.logger.info(f"Acquisition function optimization via branch and bound")
     self.logger.info(f"Batch type: {self.batch_type}")
     self.logger.info(f"Batch size: {batch_size}")
     self.logger.info(f"Internal optimization solver: {opt_solver}")
@@ -623,7 +632,7 @@ class BOAlgorithm(BOAlgorithmBase):
           sd_val = np.sqrt(self.gpsurrogate.variance(np.array([x_new])).item())
           self.logger.scalars(f"  (mu, sigma) at new sample x: {mean_val}, {sd_val} ")
       else:
-        # BNB execution path here
+        # BnB execution path here
         if self.acquisition_type == "LCB":
           acqf = LCBacquisition(self.gpsurrogate, beta=self.LCB_beta)
         elif self.acquisition_type == "EI":
@@ -763,6 +772,7 @@ class BOAlgorithm(BOAlgorithmBase):
       # Every expensive evaluation is retained
       x_evaluated = np.vstack([x_evaluated, x_eval])
       y_evaluated = np.vstack([y_evaluated, y_new])
+      self.best_y_nobj_eval_pairs.append([len(y_evaluated), min(y_evaluated[:,0])])
 
 
       ###############################################################################
@@ -822,7 +832,6 @@ class BOAlgorithm(BOAlgorithmBase):
         #if 'batch_info' in locals():
         #  self.logger.info(f"  assimilated conditional variances: {batch_info['conditional_variance'][:n_gp_add]}")
         #  self.logger.info(f"  assimilated LCB values: {batch_info['lcb'][:n_gp_add]}")
-
       else:
         # Preserve existing behavior for the other, non BnB-CV batch methods.
 
@@ -845,8 +854,11 @@ class BOAlgorithm(BOAlgorithmBase):
           self.logger.info(f"Affordable LCB transfer unavailable; bounds will be recomputed: {error}")
 
       self._train_surrogate(x_train, y_train, full_retrain=full_retrain,
-                            preserve_prior=(next_transfer is not None))
-
+                            preserve_prior=True)#(next_transfer is not None))
+      theta_physical = self.gpsurrogate.get_physical_theta()
+      beta_physical = self.gpsurrogate.get_physical_beta()
+      self.logger.info(f"Physical theta: {theta_physical}")
+      self.logger.info(f"Physical beta: {beta_physical}")
       if next_transfer is not None:
         try:
           next_transfer.validate_new_model(self.gpsurrogate, self.LCB_beta)
