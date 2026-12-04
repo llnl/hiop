@@ -351,6 +351,18 @@ class BOAlgorithm(BOAlgorithmBase):
 
     self.opt_solver = opt_solver
 
+    # Diagnostic comparison of multistart and BnB LCB optimization
+    self.compare_bnb = options.get("compare_bnb", False)
+    self.bnb_compare_options = dict(options.get("bnb_compare_options", {}))
+    self.bnb_compare_hist = []
+
+    if self.compare_bnb:
+      if self.opt_solver == "BnB" or self.acquisition_type != "LCB":
+        raise ValueError("BnB comparison requires multistart LCB optimization")
+
+      if self.prob.constraints:
+        raise ValueError("BnB comparison currently requires box constraints only")
+    
     # BnB batching 
     self.bnb_batch_method = options.get("bnb_batch_method", "kmeans")
     self.bnb_batch_options = dict(options.get("bnb_batch_options", {}))
@@ -450,6 +462,45 @@ class BOAlgorithm(BOAlgorithmBase):
 
     self.logger.info(self.gpsurrogate.cov_cond_info())
 
+  def _compare_lcb_with_bnb(self, acqf, x_ms, BOit):
+    x_ms = np.asarray(x_ms, dtype=float).reshape(-1)
+    lcb_ms = float(acqf.scalar_evaluate(x_ms))
+
+    # Independent BnB solve on the exact same acquisition function.
+    bnb_options = dict(self.bnb_compare_options)
+    bnb_options["bnb_warmstart"] = False
+
+    # Avoid perturbing the NumPy global random stream of the BO run.
+    rng_state = np.random.get_state()
+    try:
+      bnb = BnBAlgorithm(acqf, options=bnb_options, BOit=BOit)
+      bnb.initialize()
+      x_bnb = np.asarray(bnb.optimize(), dtype=float).reshape(-1)
+    finally:
+      np.random.set_state(rng_state)
+
+    lcb_bnb = float(acqf.scalar_evaluate(x_bnb))
+    lcb_lb = float(bnb.LLB)
+
+    info = {"iteration": BOit + 1, "ntrain": len(self.gpsurrogate.training_x), "x_ms": x_ms.copy(),
+            "x_bnb": x_bnb.copy(), "lcb_ms": lcb_ms, "lcb_bnb": lcb_bnb, "lcb_lb": lcb_lb,
+            "ms_bnb_gap": lcb_ms - lcb_bnb, "ms_global_gap_ub": lcb_ms - lcb_lb, "bnb_gap": bnb.final_gap,
+            "bnb_certified": bnb.certified, "bnb_stop_reason": bnb.stop_reason, "bnb_num_branches": bnb.num_branches,
+            "bnb_time": bnb.elapsed_bnb_time}
+
+    self.bnb_compare_hist.append(info)
+
+    self.logger.scalars(f"LCB comparison: MS={lcb_ms:.10e} "
+                        f"BnB={lcb_bnb:.10e} LB={lcb_lb:.10e} "
+                        f"MS-BnB={info['ms_bnb_gap']:.6e} "
+                        f"MS-LB={info['ms_global_gap_ub']:.6e} "
+                        f"BnB gap={bnb.final_gap:.6e} "
+                        f"certified={bnb.certified} "
+                        f"status={bnb.stop_reason}")
+
+    self.logger.info(f"  Multistart solution: {x_ms}")
+    self.logger.info(f"  BnB solution:        {x_bnb}")    
+    
   # Method to find the best next sampling point via optimizing the acquisition function
   def _find_best_point(self, x_train, y_train, x0 = None, BOit=0):
     self.logger.info(f"Start finding the best sampling point:")
@@ -496,27 +547,14 @@ class BOAlgorithm(BOAlgorithmBase):
     best_xopt = x_all[np.argmin(y_all)]
     y_min, y_max, y_mean = np.min(y_all), np.max(y_all), np.mean(y_all)
 
-    self.logger.scalars(
-        f"  Acquisition optimization finished with {len(y_all)} successes, {n_failures} failures"
-    )
-    self.logger.scalars(
-        f"  Acquisition values: min = {y_min:.4e}, mean = {y_mean:.4e}, max = {y_max:.4e}"
-    )
-    #else:
-    #  # Instantiate BnB with GP surrogate and BO callback
-    #  bnb = BnBAlgorithm(acqf, options=self.solver_options, BOit=BOit)
-    # 
-    #  # Initialize BnB (perhaps use old set of boxes if self.bnb_queue is not None)
-    #  bnb.initialize(queue=self.bnb_queue)
-    #  
-    #  # Run BnB optimization
-    #  best_xopt = bnb.optimize()
-    #  if self.bnb_warm_start:
-    #    # Update queue in order to warm-start BnB at next BO step
-    #    self.bnb_queue = bnb.queue
-    #  self.bnb_num_branch_hist.append(bnb.num_branches)
+    self.logger.scalars(f"  Acquisition optimization finished with {len(y_all)} successes, {n_failures} failures")
+    self.logger.scalars(f"  Acquisition values: min = {y_min:.4e}, mean = {y_mean:.4e}, max = {y_max:.4e}")
     self.logger.debug(f"Estimated optimal point x: {best_xopt}")
 
+    if self.compare_bnb:
+      self._compare_lcb_with_bnb(acqf, best_xopt, BOit)
+      self.logger.info(f"Comparison with BnB ended")
+    
     return best_xopt
   
   def _get_virtual_point(self, x):
@@ -545,8 +583,9 @@ class BOAlgorithm(BOAlgorithmBase):
     x_train = np.array(self.xtrain, copy=True)
     y_train = np.array(self.ytrain, copy=True)
 
-    # Complete true-evaluation archive.
+    #self.bnb_compare_hist = []
     
+    # Complete true-evaluation archive.
     x_evaluated = np.array(x_train, copy=True)
     y_evaluated = np.array(y_train, copy=True)
     self.logger.iterations(f"Best objective from {np.size(x_train, 0)} initial samples: {np.min(y_train):.4e} ")
