@@ -854,7 +854,7 @@ class BOAlgorithm(BOAlgorithmBase):
           self.logger.info(f"Affordable LCB transfer unavailable; bounds will be recomputed: {error}")
 
       self._train_surrogate(x_train, y_train, full_retrain=full_retrain,
-                            preserve_prior=True)#(next_transfer is not None))
+                            preserve_prior=(next_transfer is not None))
       theta_physical = self.gpsurrogate.get_physical_theta()
       beta_physical = self.gpsurrogate.get_physical_beta()
       self.logger.info(f"Physical theta: {theta_physical}")
