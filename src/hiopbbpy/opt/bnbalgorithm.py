@@ -1576,6 +1576,39 @@ class GPBoundComputationCommon:
     else:
       return sig_U, diagnostics_output
 
+  def _lcb_box_fallback(self, kL, kU):
+    """
+    Solver-free LCB lower bound for (constant-trend) KRG.
+    Valid for all supported kernel families, but loose, used as a fallback.
+    """
+    kL = np.asarray(kL, dtype=float).ravel()
+    kU = np.asarray(kU, dtype=float).ravel()
+    C = np.asarray(self.C, dtype=float)
+    ones = np.ones(kL.size)
+    # Reference kernel vector
+    k0 = 0.5 * (kL + kU)
+    # Ordinary Kriging weights at the reference vector
+    v = linalg.cho_solve((C, True), ones)
+    w = linalg.cho_solve((C, True), k0)
+    w += ((1.0 - np.sum(w)) / np.sum(v)) * v
+    # Enforce the constant-trend constraint numerically
+    w /= np.sum(w)
+    # Minimum of w^T k over the kernel interval
+    kw = np.where(w >= 0.0, kL, kU)
+    
+    Ct_w = C.T @ w
+    quad = float(Ct_w @ Ct_w)
+    cross = float(w @ kw)
+    # Small numerical safety margin
+    pad = 1.e-12 * (1.0 + abs(quad) + 2.0 * np.sum(np.abs(w * kw)))
+    
+    var_U = float(self.sigma2) * max(0.0, 1.0 + quad - 2.0 * cross + pad)
+    mu_L, _ = self.mu_bounds(kL, kU)
+    lb = float(mu_L) - float(self.acqf.beta) * np.sqrt(var_U)
+    if not np.isfinite(lb):
+      return -np.inf
+    return lb
+
   def kernel_loss_bounds(self, l, u):
     """Direct bounds on q_i(x)=-log(k_i(x)) over [l,u]."""
     training_x = np.asarray(self.x, dtype=float)
@@ -1743,38 +1776,37 @@ class GPBoundComputationCommon:
       assert self.p == 1.0 or self.p == 2.0, "not supporting p not equal to 1 or 2"
 
     self.expsec_weights = np.ones(np.asarray(self.gamma).size)
-      
-    failed_LB_opt = False
+
     if isinstance(self.acqf, LCBacquisition):
-      # opt_mode = 0 (previous baseline w ratio constraints)
-      # opt_mode = 1 (Convex relaxation w no ratio constraints on k and no affine constraints)
-      # opt_mode = 2 (Most recent relaxation w ratio constraints and affine constraints
-      opt_mode = self.opt_mode
-      
+      acqf_L = -np.inf
+
       if not skip_LB:
-        with warnings.catch_warnings():
-          warnings.simplefilter("ignore", category=UserWarning)
-          #
-          # Lower bound
-          #
-          acqf_L, d_str = self.LCB_LB(l, u, kL, kU, opt_mode=opt_mode)
-          diagnostics_str += f"{d_str}"
-        for i in range(self.opt_mode):
-          if not np.isfinite(acqf_L):
-            failed_LB_opt = True
-            print("Warning: was not able to determine lower-bound in previous mode ", opt_mode, "... switching", flush=True)
-            opt_mode -= 1
-            with warnings.catch_warnings():
-              warnings.simplefilter("ignore", category=UserWarning)
-              acqf_L, d_str = self.LCB_LB(l, u, kL, kU, opt_mode=opt_mode)
-              diagnostics_str += f"{d_str}"
-              print(f"finished in mode {opt_mode}!!!!!!!!!!!!!!!!!!")
-          else:
-            failed_LB_opt = False
-      else:
-        acqf_L = -np.inf 
-        failed_LB_opt = False
-    if not isinstance(self.acqf, LCBacquisition) or failed_LB_opt:
+        min_mode = 0 if self.kernel_spec == "pow_exp" else 5
+
+        if not min_mode <= self.opt_mode <= 6:
+          raise ValueError(f"Unsupported opt_mode={self.opt_mode} for kernel={self.kernel_spec}")
+
+        for opt_mode in range(self.opt_mode, min_mode - 1, -1):
+          with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=UserWarning)
+
+            acqf_L, d_str = self.LCB_LB(l, u, kL, kU, opt_mode=opt_mode)
+            diagnostics_str += d_str
+
+          if np.isfinite(acqf_L):
+            break
+
+          print(f"WARNING: LCB relaxation mode {opt_mode} failed", flush=True)
+
+        if not np.isfinite(acqf_L):
+          acqf_L = self._lcb_box_fallback(kL, kU)
+          self.expsec_weights = np.ones(np.asarray(self.gamma).size)
+
+          diagnostics_str += "Analytical LCB fallback\n"
+
+          print(f"WARNING: Using analytical LCB bound {acqf_L:.8e}", flush=True)
+    
+    if not isinstance(self.acqf, LCBacquisition):
       # mean bounds
       mu_L, mu_U = self.mu_bounds(kL, kU)
       sig_L = self.sig_LB(kL, kU, l=l, u=u)
