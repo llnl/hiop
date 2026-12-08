@@ -336,11 +336,11 @@ def main():
         return "-" if v is None else f"{v:.3g}"
     print(f"Found {len(run_rows)} runs in {len(config_rows)} configurations; {len(flag_rows)} flagged iteration rows.")
     print("Ranked by observed BnB win rate (not by true objective quality):")
-    print(f"{'problem/kernel':27s} {'n0':>4s} {'BO':>4s} {'done':>6s} {'pairs':>6s} {'win%':>7s} {'worse':>6s} {'cert%':>7s} {'bound':>6s} {'badcert':>7s} {'mean gain':>10s} {'BnB s':>10s}")
+    print(f"{'problem/kernel':27s} {'n0':>4s} {'BO':>4s} {'done':>6s} {'pairs':>6s} {'win%':>7s} {'worse':>6s} {'cert%':>7s} {'bound':>6s} {'badcert':>7s} {'net gain':>10s} {'BnB s':>10s}")
     for r in config_rows:
         label = f"{r['problem']}/{r['kernel']}"
         done = f"{r['complete_runs']}/{r['runs']}"
-        print(f"{label:27s} {r['nsamples']:>4s} {r['maxboiter']:>4s} {done:>6s} {r['paired']:6d} {fmt(r['win_pct']):>7s} {r['bnb_worse']:6d} {fmt(r['certified_pct']):>7s} {r['bound_violations']:6d} {r['certificate_inconsistent']:7d} {fmt(r['mean_positive_gap']):>10s} {fmt(r['mean_bnb_s']):>10s}")
+        print(f"{label:27s} {r['nsamples']:>4s} {r['maxboiter']:>4s} {done:>6s} {r['paired']:6d} {fmt(r['win_pct']):>7s} {r['bnb_worse']:6d} {fmt(r['certified_pct']):>7s} {r['bound_violations']:6d} {r['certificate_inconsistent']:7d} {fmt(r['mean_signed_gap']):>10s} {fmt(r['mean_bnb_s']):>10s}")
     print(f"Detailed CSVs: {out.resolve()}")
     if any(r["status"] not in ("complete", "complete_rows_unverified") for r in run_rows):
         print("WARNING: missing, incomplete, failed, or unconfirmed runs; inspect run_summary.csv before interpreting rankings.")
