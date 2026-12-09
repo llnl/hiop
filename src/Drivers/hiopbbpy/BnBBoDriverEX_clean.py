@@ -247,6 +247,7 @@ if __name__ == "__main__":
   parser.add_argument("--bnbmaxtime", type=float, default=180., help="maximum time for bnb opt") 
   parser.add_argument("--bnb", action=argparse.BooleanOptionalAction, type=bool, default=True, help="BnB or multistart")
   parser.add_argument("--nsamples", type=int, default=6, help="number of initial samples")
+  parser.add_argument("--n_start", type=int, default=10, help="Number of multistart LCB starting points")
   parser.add_argument("--gp_kernel", type=str, default="se", help="GP kernel: se, matern12, matern32, or matern52")
   parser.add_argument("--nretraingp", type=int, default=1, help="number of BO iterations after which the GP is fully retrained")
   parser.add_argument("--bo_batch_size", type=int, default=1, help="Number of batches used by the batched BO algorithm")
@@ -263,7 +264,7 @@ if __name__ == "__main__":
   parser.add_argument("--diagnostics", action=argparse.BooleanOptionalAction, type=bool, default=False, help="build and print diagnostics")
   parser.add_argument("--bnb_compare", action=argparse.BooleanOptionalAction, type=bool, default=False, help="compare BnB with multistart at each BO iteration")
   parser.add_argument("--bnb_compare_file", type=Path, default=None, help="write one CSV row per LCB comparison (new file)")
-
+  parser.add_argument("--bo_timing_file", type=Path, default=None, help="Write BO iteration timing and convergence data to CSV")
   parser.add_argument("--tilted_q", type=float, default=0.25)
   parser.add_argument("--tilted_theta", type=float, default=1.0)
   parser.add_argument("--tilted_c", type=float, default=0.15)
@@ -364,10 +365,19 @@ if __name__ == "__main__":
     nx = problem.ndim
   problem.set_constraints([])  
 
+  # initial samples
   problem.set_seed(randseed)
+  t_driver_init = time.perf_counter()
+
+  t_sample = time.perf_counter()
   x_train = problem.sample(n_samples)
+  init_sample_wall_s = time.perf_counter() - t_sample
+
+  t_obj = time.perf_counter()
   y_train = problem.evaluate(x_train)
-  
+  init_obj_wall_s = time.perf_counter() - t_obj
+
+  # GP parameters
   theta = 1.  # hyperparameter for GP kernel
   fix_theta = False
   theta_bounds = [0.05, 5]
@@ -393,7 +403,9 @@ if __name__ == "__main__":
   nugget = 1e-12
 
   gp_model = smtKRG(theta, problem.xlimits, nx, corr=corr, pow_exp_power=pow_exp_power, eval_noise=eval_noise, fix_theta=fix_theta, theta_bounds=theta_bounds, hyper_opt=hyper_opt, nugget=nugget)
+  t_gp = time.perf_counter()
   gp_model.train(x_train, y_train)
+  driver_init_gp_wall_s = time.perf_counter() - t_gp
 
   beta = 3
   if acquisition_type == 'LCB':
@@ -442,6 +454,7 @@ if __name__ == "__main__":
     'opt_solver' : 'SLSQP',
     'bnb_warmstart' : args.bnb_warmstart,
     'nretraingp' : args.nretraingp,
+    'n_start': args.n_start,
     'bnb_affordable_lcb_transfer': False,
   }
   if BnB:
@@ -492,11 +505,59 @@ if __name__ == "__main__":
         csv.DictWriter(f, fieldnames=fields).writerow(row)
 
     options["bnb_compare_callback"] = write_comparison
+
   start_time = time.perf_counter()
+
   bo = BOAlgorithm(problem, gp_model, x_train, y_train, options=options)
+  driver_init_wall_s = time.perf_counter() - t_driver_init
+  
+  if args.mpimode:
+    n_obj_workers = comm.Get_size() - 1
+  else:
+    n_obj_workers = options["obj_evaluator"].num_workers()
+
+  metadata = {"problem": problem_name, "nx": nx, "seed": randseed, "kernel": gp_kernel,
+              "algorithm": "bnb" if BnB else "multistart",
+              "batch_type": bo.batch_type, "batch_size": bo.batch_size, "n_start": bo.n_start,
+              "nsamples": n_samples, "bo_maxiter": boiter, "nretraingp": args.nretraingp,
+              "n_obj_workers": int(n_obj_workers), "bnbtol": bnbtol, "relbnbtol": relbnbtol,
+              "bnbmaxiter": bnbmaxiter, "bnbmaxtime": bnbmaxtime, "optmode": args.optmode,
+              "bnb_warmstart": args.bnb_warmstart, "bnb_warmstart_nodes": args.bnb_warmstart_nodes,
+              "bnb_batch_max_add": bo_bnb_batch_max_add, "bnb_compare": args.bnb_compare,
+              # Initialization timings outside BOAlgorithm.optimize()
+              "init_sample_wall_s": init_sample_wall_s,
+              "init_obj_wall_s": init_obj_wall_s,
+              "driver_init_gp_wall_s": driver_init_gp_wall_s,
+              "driver_init_wall_s": driver_init_wall_s,
+              "driver_init_overhead_s": (driver_init_wall_s - init_obj_wall_s)}
+  print("BO_TIMING_META " + json.dumps(metadata), flush=True)
+
+  # BO optimization loop 
   bo.optimize()
   end_time = time.perf_counter()
   print(f"Elapsed time: {end_time - start_time} seconds")
+
+  
+  # save timing info to file
+  if args.bo_timing_file is not None:
+    path = args.bo_timing_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    if bo.timing_history:
+      init_metadata = {"bo_init_wall_s": bo.timing_init["init_wall_s"],
+                       "bo_init_gp_wall_s": bo.timing_init["init_gp_wall_s"],
+                       "f_initial": bo.timing_init["f_best"]}
+
+      rows = [{**metadata, **init_metadata, **row} for row in bo.timing_history]
+
+      with path.open("x", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+      print(f"BO timing data written to {path}")
+
+  # other saving
   x_bo = bo.getOptimizationHistory()[0]
   x_train_superset = np.concatenate((x_train, x_bo), axis=0)
 

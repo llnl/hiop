@@ -21,6 +21,7 @@ from .bnbalgorithm import BnBAlgorithm, AffordableLCBTransfer
 from .opt_utils import minimizer_wrapper
 from .optproblem import IpoptProb
 import os
+import json
 
 def _smt_option(options, name, default=None):
   try:
@@ -603,6 +604,10 @@ class BOAlgorithm(BOAlgorithmBase):
 
   # Method to perform Bayesian optimization
   def optimize(self):
+    t_optimize_start = perf_counter()
+    self.timing_history = []
+    cum_obj_wall_s = 0.0
+    
     # x_train/y_train below denote only the active GP training set.
     x_train = np.array(self.xtrain, copy=True)
     y_train = np.array(self.ytrain, copy=True)
@@ -614,7 +619,9 @@ class BOAlgorithm(BOAlgorithmBase):
     y_evaluated = np.array(y_train, copy=True)
     self.logger.iterations(f"Best objective from {np.size(x_train, 0)} initial samples: {np.min(y_train):.4e} ")
 
+    t_gp_init = perf_counter()
     self._train_surrogate(x_train, y_train, full_retrain=True)
+    init_gp_wall_s = perf_counter() - t_gp_init
 
     corr = str(_smt_option(self.gpsurrogate.surrogatesmt.options, "corr", "pow_exp")).lower()
     power = float(_smt_option(self.gpsurrogate.surrogatesmt.options, "pow_exp_power", 2.0))
@@ -645,11 +652,26 @@ class BOAlgorithm(BOAlgorithmBase):
     self.x_hist = []
     self.y_hist = []
     prev_best_y = best_constrained_train_y
-    self.bo_iteration_hist = []    
+    self.bo_iteration_hist = []
+
+    # timing
+    timing_best_f = float(best_constrained_train_y)
+    self.timing_init = {"n_init": int(len(y_train)), "init_gp_wall_s": init_gp_wall_s, "init_wall_s": perf_counter() - t_optimize_start,
+                        "f_best": timing_best_f if np.isfinite(timing_best_f) else None}
+    self.logger.info("BO_TIMING_INIT " + json.dumps(self.timing_init))
+    t_loop_start = perf_counter()
+    
     for i in range(self.bo_maxiter):
+      t_iter = perf_counter()
+      acq_wall_s = 0.0
+      batch_select_wall_s = 0.0
+      gp_virtual_wall_s = 0.0
+      gp_wall_s = 0.0
+      
       self.logger.critical(f"*****************************")
       self.logger.critical(f"Iteration {i+1}/{self.bo_maxiter}")
 
+      
       bo_iteration_number = i + 1
       #
       # Diagnostics code
@@ -682,7 +704,10 @@ class BOAlgorithm(BOAlgorithmBase):
         for j in range(self.batch_size):
           # Get a new sample point
           self.logger.scalars(f"In batch {j+1}/{self.batch_size}")
+
+          t_acq = perf_counter()
           x_new = self._find_best_point(x_train, y_train_virtual, BOit=i)
+          acq_wall_s += perf_counter() - t_acq
 
           #selected_point_metrics.append(_new_point_clustering_metrics(self.gpsurrogate, x_train, x_new))
           
@@ -697,13 +722,18 @@ class BOAlgorithm(BOAlgorithmBase):
 
             # Update training set with the virtual point
             y_train_virtual = np.vstack([y_train_virtual, y_virtual])
+            
+            t_gp = perf_counter()
             self._train_surrogate(x_train, y_train_virtual, full_retrain=False)
+            gp_virtual_wall_s += perf_counter() - t_gp
 
           mean_val = self.gpsurrogate.mean(np.array([x_new])).item()
           sd_val = np.sqrt(self.gpsurrogate.variance(np.array([x_new])).item())
           self.logger.scalars(f"  (mu, sigma) at new sample x: {mean_val}, {sd_val} ")
       else:
         # BnB execution path here
+        t_acq = perf_counter()
+        
         if self.acquisition_type == "LCB":
           acqf = LCBacquisition(self.gpsurrogate, beta=self.LCB_beta)
         elif self.acquisition_type == "EI":
@@ -715,8 +745,7 @@ class BOAlgorithm(BOAlgorithmBase):
         bnb_options["collect_batch_candidates"] = (self.bnb_batch_method == "conditional_variance")
         bnb = BnBAlgorithm(acqf, options=bnb_options, BOit=i)        
      
-        # Initialize BnB (perhaps use old set of boxes if self.bnb_queue is not None)
-        #bnb.initialize(partition=self.bnb_partition, transfer_lower_bound=self.bnb_lower_bound_transfer)
+        # Initialize/warm-start BnB
         restart_transfer = self.bnb_lower_bound_transfer
 
         if self.bnb_affordable_lcb_transfer:
@@ -728,6 +757,7 @@ class BOAlgorithm(BOAlgorithmBase):
         bnb.initialize(partition=self.bnb_partition, transfer_lower_bound=restart_transfer)
         # Run BnB optimization
         best_xopt = bnb.optimize()
+        acq_wall_s += perf_counter() - t_acq
         self.logger.info(f"BnB nodes explored: {bnb.num_branches}")
         self.logger.info(f"size of BnB queue = {len(bnb.queue)}")
         self.logger.info(f"optimal point = {best_xopt}")
@@ -767,10 +797,14 @@ class BOAlgorithm(BOAlgorithmBase):
 
             if (incumbent_gap <= self.bo_stop_tol and global_lcb_gap <= self.bo_stop_tol):
               self.logger.critical(f"BO stopping: LCB converged: incumbent LCB gap={incumbent_gap:.3e} | "
-                  f"gap at LCB best {global_lcb_gap:.3e}. tol={self.bo_stop_tol:.3e}")
-              break            
+                                   f"gap at LCB best {global_lcb_gap:.3e}. tol={self.bo_stop_tol:.3e}")
+              self.logger.info("BO_TIMING_STOP " + json.dumps({"iteration": int(i + 1), "reason": "lcb_converged",
+                                                               "n_obj_evals": 0, "acq_wall_s": acq_wall_s,
+                                                               "iter_wall_s": perf_counter() - t_iter,
+                                                               "cum_wall_s": (perf_counter() - t_loop_start)}))
+              break
 
-        
+        t_batch_select = perf_counter()
         if self.bnb_batch_method == "conditional_variance":
           selection_options = dict(self.bnb_batch_options)
           selection_options.setdefault("is_feasible", self.prob.if_feasible)
@@ -811,6 +845,7 @@ class BOAlgorithm(BOAlgorithmBase):
           x_new = node_pts[chosen]
 
         q_batch = len(x_new)
+        batch_select_wall_s = perf_counter() - t_batch_select
         x_eval = np.asarray(x_new, dtype=float)
 
         if corr == "pow_exp" and np.isclose(power, 2.0):
@@ -837,8 +872,21 @@ class BOAlgorithm(BOAlgorithmBase):
         # to x_train while constructing the virtual batch.
         x_eval = np.asarray(x_train[-q_batch:], dtype=float)
 
+      #
       # evaluate true function for all batch candidates
+      #
+      t_obj_start = perf_counter()
       y_new = np.asarray(self.obj_evaluator.run(self.prob.evaluate, x_eval))
+      t_obj_end = perf_counter()
+
+      obj_wall_s = t_obj_end - t_obj_start
+      cum_obj_wall_s += obj_wall_s
+      n_obj_evals = int(x_eval.shape[0])
+
+      # Time-to-target quantities, excluding initialization and GP retraining
+      cum_wall_at_eval_s = t_obj_end - t_loop_start
+      cum_overhead_at_eval_s = cum_wall_at_eval_s - cum_obj_wall_s
+      pre_eval_wall_s = t_obj_start - t_iter
 
       # Every expensive evaluation is retained
       x_evaluated = np.vstack([x_evaluated, x_eval])
@@ -923,9 +971,12 @@ class BOAlgorithm(BOAlgorithmBase):
         except (TypeError, ValueError, RuntimeError, FloatingPointError) as error:
           self.logger.info(f"Affordable LCB transfer unavailable; bounds will be recomputed: {error}")
 
+      t_gp = perf_counter()
       self._train_surrogate(x_train, y_train, full_retrain=full_retrain,
                             preserve_covariance_hyperparameters=(next_transfer is not None),
                             preserve_prior_mean=False)
+      gp_wall_s = perf_counter() - t_gp
+      
       theta_physical = self.gpsurrogate.get_physical_theta()
       beta_physical = self.gpsurrogate.get_physical_beta()
       self.logger.info(f"Physical theta: {theta_physical}")
@@ -968,19 +1019,43 @@ class BOAlgorithm(BOAlgorithmBase):
       for j in range(q_batch):
         self.logger.debug(f"  {y_new[j]}")
 
-      #for j, point_metrics in enumerate(selected_point_metrics):
-      #  self.logger.scalars(f"Selected-point clustering at end of BO iteration {bo_iteration_number}, batch point {j+1}: ")
-      #  self.logger.scalars(f"  domain_nn(Euclidean dist)="
-      #                      f"{point_metrics['domain_nn']:.6e}, "
-      #                      f"smt_nn(distance in SMT coordinates)="
-      #                      f"{point_metrics['smt_nn']:.6e}, "
-      #                      f"kernel_nn(theta-weighted distances)="
-      #                      f"{point_metrics['kernel_nn']:.6e}, "
-      #                      f"kernel_corr_to_nearest="
-      #                      f"{point_metrics['kernel_corr_to_nearest']:.6e}, "
-      #                      f"nearest_old_index="
-      #                      f"{point_metrics['nearest_old_index']}")
+      # Maintain a full-precision feasible incumbent for benchmarking, independent of GP
+      valid = (np.asarray(feas_new, dtype=bool).reshape(-1) & np.isfinite(y_new).reshape(-1))
 
+      if np.any(valid):
+          f_batch_best = float(np.min(y_new[valid]))
+          timing_best_f = min(timing_best_f, f_batch_best)
+      else:
+          f_batch_best = None
+
+      t_iter_end = perf_counter()
+
+      iter_wall_s = t_iter_end - t_iter
+      overhead_wall_s = iter_wall_s - obj_wall_s
+      cum_wall_s = t_iter_end - t_loop_start
+
+      timing = {"iteration": int(i + 1),
+                # Evaluation counts
+                "n_obj_evals": n_obj_evals, "cum_obj_evals": int(len(y_evaluated)),
+                "cum_bo_evals": int(len(y_evaluated) - self.init_ntrain),
+                "ntrain": int(x_train.shape[0]),
+                # Individual timings
+                "acq_wall_s": acq_wall_s, "batch_select_wall_s": batch_select_wall_s, "gp_virtual_wall_s": gp_virtual_wall_s,
+                "gp_wall_s": gp_wall_s, "obj_wall_s": obj_wall_s, "pre_eval_wall_s": pre_eval_wall_s,
+                "post_eval_wall_s": t_iter_end - t_obj_end, "iter_wall_s": iter_wall_s, "overhead_wall_s": overhead_wall_s,
+                # Cumulative timings at end of iteration
+                "cum_wall_s": cum_wall_s, "cum_obj_wall_s": cum_obj_wall_s, "cum_overhead_s": cum_wall_s - cum_obj_wall_s,
+                # Cumulative timings at evaluation completion
+                "cum_wall_at_eval_s": cum_wall_at_eval_s, "cum_overhead_at_eval_s": cum_overhead_at_eval_s,
+                # Objective values at full precision
+                "f_batch_best": f_batch_best,
+                "f_best": (timing_best_f if np.isfinite(timing_best_f) else None),
+                #other
+                "full_retrain": bool(full_retrain)}
+
+      self.timing_history.append(timing)
+      self.logger.info("BO_TIMING " + json.dumps(timing))
+      # end of BO loop 
       prev_best_y = curr_best_y
 
     # active GP points
