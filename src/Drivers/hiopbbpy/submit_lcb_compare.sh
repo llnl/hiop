@@ -2,30 +2,32 @@
 # Run from the directory containing BnBBoDriverEX_clean.py, or set DRIVER.
 
 # Example with env vars:
-# > BANK=hiop PARTITION=pdebug BNB_MAXTIME=25000 BNB_MAXITER=5000 BNB_TOL=0.01 REL_BNB_TOL=0.01 NRETRAINGP=1 OPT_MODE=6 WORKERS=2 MAX_PARALLEL=8 ./submit_lcb_compare.sh Michalewicz 10 10 2
-
+# > BANK=hiop PARTITION=pdebug BNB_MAXTIME=25000 BNB_MAXITER=5000 BNB_TOL=0.01 REL_BNB_TOL=0.01 NRETRAINGP=1 OPT_MODE=6 WORKERS=2 MAX_PARALLEL=8 NSEED=4 ./submit_lcb_compare.sh Michalewicz 10 10 2
+# >  BANK=hiop PARTITION=pserial BNB_MAXTIME=120 BNB_MAXITER=5000 BNB_TOL=1e-3 REL_BNB_TOL=1e-3 NRETRAINGP=1 OPT_MODE=6 WORKERS=2 MAX_PARALLEL=20  NSEED=4 WALLTIME=01:59:00 ./submit_lcb_compare.sh Hartmann 20 30 6
 set -euo pipefail
 if (( $# < 3 || $# > 4 )); then
-  echo "Usage: $0 PROBLEM NSAMPLES MAXBOITER [NX]" >&2
+  echo "Usage: $0 PROBLEM NSAMPLES MAXBOITER NX" >&2
   exit 2
 fi
-problem=$1; nsamples=$2; boiter=$3
-case "$problem" in
-  Branin) fixed_nx=2 ;;
-  Hartmann|HartmannLike) fixed_nx=6 ;;
-  Shekel) fixed_nx=4 ;;
-  TiltedPeriodicTrend) fixed_nx=8 ;;
-  SparseActive) fixed_nx=10 ;;
-  QuadraticShift|Periodic|Michalewicz) fixed_nx=0 ;;
-  *) echo "Unknown problem: $problem" >&2; exit 2 ;;
-esac
-if (( fixed_nx > 0 )); then
-  nx=${4:-$fixed_nx}
-  [[ $nx == "$fixed_nx" ]] || { echo "$problem requires NX=$fixed_nx" >&2; exit 2; }
-else
-  nx=${4:-2}
-fi
-workers=${WORKERS:-2}; parallel=${MAX_PARALLEL:-4}; seed0=${SEED0:-42}
+problem=$1; nsamples=$2; boiter=$3; nx=$4
+#case "$problem" in
+#  Branin) fixed_nx=2 ;;
+#  Hartmann|HartmannLike) fixed_nx=6 ;;
+#  Shekel) fixed_nx=4 ;;
+#  TiltedPeriodicTrend) fixed_nx=8 ;;
+#  SparseActive) fixed_nx=10 ;;
+#  QuadraticShift|Periodic|Michalewicz) fixed_nx=0 ;;
+#  *) echo "Unknown problem: $problem" >&2; exit 2 ;;
+#esac
+#if (( fixed_nx > 0 )); then
+#  nx=${4:-$fixed_nx}
+#  [[ $nx == "$fixed_nx" ]] || { echo "$problem requires NX=$fixed_nx" >&2; exit 2; }
+#else
+#  nx=${4:-2}
+#fi
+
+workers=${WORKERS:-2}; parallel=${MAX_PARALLEL:-4}
+seed0=${SEED0:-42}; nseed=${NSEED:-${NSEEDS:-10}}
 maxiter=${BNB_MAXITER:-5000}; maxtime=${BNB_MAXTIME:-1800}
 atol=${BNB_TOL:-0.01}; rtol=${REL_BNB_TOL:-0.01}
 retrain=${NRETRAINGP:-5}; optmode=${OPT_MODE:-6}
@@ -34,9 +36,18 @@ for value in "$nsamples" "$boiter" "$nx" "$workers" "$parallel" "$maxiter" "$max
   [[ $value =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive integer, got $value" >&2; exit 2; }
 done
 [[ $seed0 =~ ^(0|[1-9][0-9]*)$ ]] || { echo 'SEED0 must be nonnegative integer' >&2; exit 2; }
-(( seed0 <= 4294967286 )) || { echo 'SEED0+9 exceeds NumPy seed range' >&2; exit 2; }
+[[ $nseed =~ ^[1-9][0-9]*$ ]] || {
+  echo 'NSEED must be a positive integer' >&2
+  exit 2
+}
+(( seed0 + nseed - 1 <= 4294967295 )) || {
+  echo 'Seed range exceeds NumPy seed limit' >&2
+  exit 2
+}
 (( nsamples >= 2 )) || { echo 'NSAMPLES must be >= 2' >&2; exit 2; }
-(( parallel <= 40 )) || { echo 'MAX_PARALLEL must be <= 40' >&2; exit 2; }
+if (( parallel > 4 * nseed )); then
+  parallel=$((4 * nseed))
+fi
 # Reserve one core for the BO master and one for each worker.
 cpus=$((workers + 1))
 if [[ $partition == pserial ]] && (( cpus > 36 )); then
@@ -70,7 +81,7 @@ mkdir -p "$campaign/logs"
 manifest=$campaign/manifest.csv
 printf '%s\n' 'task_id,problem,nx,nsamples,maxboiter,kernel,seed,nretraingp,optmode,bnbtol,relbnbtol,bnbmaxiter,bnbmaxtime,num_workers,n_start,beta,relative_csv' > "$manifest"
 task=0
-for (( seed=seed0; seed<seed0+10; seed++ )); do
+for (( seed=seed0; seed<seed0+nseed; seed++ )); do
   mkdir -p "$campaign/seed_$seed"
   for kernel in se matern12 matern32 matern52; do
     name="${problem}_${nsamples}_${boiter}_${kernel}.csv"
@@ -88,7 +99,7 @@ account=()
 if [[ -n ${BANK:-} ]]; then account=(--account="$BANK"); fi
 printf 'Campaign: %s\n' "$campaign"
 printf 'Submitting %s tasks (%s simultaneous), %s cores/task, partition=%s, walltime=%s\n' "$task" "$parallel" "$cpus" "$partition" "$walltime"
-jobid=$(sbatch --parsable --array="0-39%$parallel" --partition="$partition" \
+jobid=$(sbatch --parsable --array="0-$((task-1))%$parallel" --partition="$partition" \
   --time="$walltime" --cpus-per-task="$cpus" "${account[@]}" \
   --chdir="$(dirname "$driver")" \
   --output="$campaign/logs/%A_%a.out" --error="$campaign/logs/%A_%a.err" \

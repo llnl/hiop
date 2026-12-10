@@ -5,6 +5,11 @@ import matplotlib.pyplot as plt
 
 from hiopbbpy.problems import Problem, BraninProblem
 from hiopbbpy.problems.TiltedPeriodicTrendProblem import TiltedPeriodicTrendProblem
+
+from hiopbbpy.problems.Gallagher101Problem import Gallagher101Problem
+from hiopbbpy.problems.LunacekBiRastriginProblem import LunacekBiRastriginProblem
+from hiopbbpy.problems.CompositeGriewankRosenbrockProblem import CompositeGriewankRosenbrockProblem
+
 from hiopbbpy.surrogate_modeling import smtKRG
 from hiopbbpy.opt import BnBAlgorithm, BOAlgorithm, LCBacquisition, EIacquisition
 from hiopbbpy.utils import MPIEvaluator
@@ -265,6 +270,7 @@ if __name__ == "__main__":
   parser.add_argument("--bnb_compare", action=argparse.BooleanOptionalAction, type=bool, default=False, help="compare BnB with multistart at each BO iteration")
   parser.add_argument("--bnb_compare_file", type=Path, default=None, help="write one CSV row per LCB comparison (new file)")
   parser.add_argument("--bo_timing_file", type=Path, default=None, help="Write BO iteration timing and convergence data to CSV")
+  parser.add_argument("--bbob_instance", type=int, default=1, help="BBOB benchmark instance number")
   parser.add_argument("--tilted_q", type=float, default=0.25)
   parser.add_argument("--tilted_theta", type=float, default=1.0)
   parser.add_argument("--tilted_c", type=float, default=0.15)
@@ -338,7 +344,9 @@ if __name__ == "__main__":
 
   acquisition_type = 'LCB' 
   BnB = args.bnb
-  assert problem_name in ["QuadraticShift", "Periodic", "Michalewicz", "Branin", "Hartmann", "HartmannLike", "Shekel", "SparseActive", "TiltedPeriodicTrend"], "unrecognized problem name"
+  assert problem_name in ["QuadraticShift", "Periodic", "Michalewicz", "Branin", "Hartmann", "HartmannLike",
+                          "Shekel", "SparseActive", "TiltedPeriodicTrend", "Gallagher101", "LunacekBiRastrigin",
+                          "CompositeGriewankRosenbrock"], "unrecognized problem name"
   
   if problem_name == "QuadraticShift":
     c = 0.5 * np.ones(nx) #np.linspace(0.25, 0.75, num=nx)
@@ -346,7 +354,14 @@ if __name__ == "__main__":
   elif problem_name == "Periodic":
     problem = PeriodicObjective(ndim=nx)
   elif problem_name == "TiltedPeriodicTrend":
-    problem = TiltedPeriodicTrendProblem(ndim=nx, q=args.tilted_q, theta=args.tilted_theta, c=args.tilted_c, delta=args.tilted_delta, eta=args.tilted_eta)    
+    problem = TiltedPeriodicTrendProblem(ndim=nx, q=args.tilted_q, theta=args.tilted_theta,
+                                         c=args.tilted_c, delta=args.tilted_delta, eta=args.tilted_eta)
+  elif problem_name == "Gallagher101":
+    problem = Gallagher101Problem(ndim=nx, instance=args.bbob_instance)
+  elif problem_name == "LunacekBiRastrigin":
+    problem = LunacekBiRastriginProblem(ndim=nx, instance=args.bbob_instance)
+  elif problem_name == "CompositeGriewankRosenbrock":
+    problem = CompositeGriewankRosenbrockProblem(ndim=nx, instance=args.bbob_instance)
   elif problem_name == "Michalewicz":
     problem = MichalewiczObjective(ndim=nx)
   elif problem_name == "Branin":
@@ -479,13 +494,13 @@ if __name__ == "__main__":
     options['bnb_compare_options']['bnb_warmstart'] = False
   if args.bnb_compare_file is not None:
     path = args.bnb_compare_file
-    metadata = dict(problem=problem_name, nx=nx, nsamples=n_samples,
-                    maxboiter=boiter, kernel=gp_kernel, seed=randseed,
-                    nretraingp=args.nretraingp, n_start=options.get("n_start", 10),
-                    beta=beta, optmode=args.optmode, bnbtol=bnbtol,
-                    relbnbtol=relbnbtol, bnbmaxiter=bnbmaxiter,
-                    bnbmaxtime=bnbmaxtime, num_workers=args.num_workers)
-    fields = list(metadata) + ["iteration", "ntrain", "x_ms", "x_bnb",
+    compare_metadata = dict(problem=problem_name, nx=nx, nsamples=n_samples,
+                            maxboiter=boiter, kernel=gp_kernel, seed=randseed,
+                            nretraingp=args.nretraingp, n_start=options.get("n_start", 10),
+                            beta=beta, optmode=args.optmode, bnbtol=bnbtol,
+                            relbnbtol=relbnbtol, bnbmaxiter=bnbmaxiter,
+                            bnbmaxtime=bnbmaxtime, num_workers=args.num_workers)
+    fields = list(compare_metadata) + ["iteration", "ntrain", "x_ms", "x_bnb",
         "lcb_ms", "lcb_bnb", "lcb_lb", "bnb_lub", "ms_bnb_gap",
         "ms_global_gap_ub", "bnb_gap", "bnb_certified", "bnb_has_incumbent",
         "ms_feasible", "bnb_feasible", "bnb_stop_reason", "bnb_num_branches",
@@ -496,7 +511,7 @@ if __name__ == "__main__":
       csv.DictWriter(f, fieldnames=fields).writeheader()
 
     def write_comparison(info):
-      row = {**metadata, **info}
+      row = {**compare_metadata, **info}
       for key in ("x_ms", "x_bnb"):
         if key in row:
           row[key] = json.dumps(np.asarray(row[key]).tolist())

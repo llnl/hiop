@@ -31,4 +31,4 @@ srun --ntasks=1 --cpus-per-task="$SLURM_CPUS_PER_TASK" \
   --optmode "$optmode" --bnbtol "$atol" --relbnbtol "$rtol" \
   --bnbmaxiter "$maxiter" --bnbmaxtime "$maxtime" --num_workers "$workers" \
   --bo_batch_size 1 --bnb_compare --no-bnb --no-bnb_warmstart \
-  --no-save_data --no-make_plts --bnb_compare_file "$out"
+  --no-save_data --no-make_plts --bnb_compare_file "$out" --n_start 100
