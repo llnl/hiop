@@ -1781,12 +1781,24 @@ class GPBoundComputationCommon:
       acqf_L = -np.inf
 
       if not skip_LB:
-        min_mode = 0 if self.kernel_spec == "pow_exp" else 5
+        if self.kernel_spec == "pow_exp":
+          if self.p == 2.0:
+            supported_modes = (6, 5, 4, 3, 2, 1, 0)
+          elif self.p == 1.0:
+            supported_modes = (6, 5, 2, 1, 0)
+          else:
+            raise ValueError(f"Unsupported kernel power p={self.p}")
+        elif self.kernel_spec in ("matern32", "matern52"):
+          supported_modes = (6, 5)
+        else:
+          raise ValueError(f"Unsupported kernel {self.kernel_spec}")
 
-        if not min_mode <= self.opt_mode <= 6:
-          raise ValueError(f"Unsupported opt_mode={self.opt_mode} for kernel={self.kernel_spec}")
+        if self.opt_mode not in supported_modes:
+          raise ValueError(f"Unsupported opt_mode={self.opt_mode} " f"for kernel={self.kernel_spec}")
 
-        for opt_mode in range(self.opt_mode, min_mode - 1, -1):
+        for opt_mode in supported_modes:
+          if opt_mode > self.opt_mode:
+            continue
           with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=UserWarning)
 
