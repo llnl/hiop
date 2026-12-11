@@ -667,6 +667,9 @@ class BOAlgorithm(BOAlgorithmBase):
       batch_select_wall_s = 0.0
       gp_virtual_wall_s = 0.0
       gp_wall_s = 0.0
+
+      bnb_stats = {"bnb_num_branches": None, "bnb_num_initial_boxes": None, "bnb_time": None, "bnb_gap": None, "bnb_stop_reason": None,
+                   "bnb_certified": None, "bnb_ntrain": None,}
       
       self.logger.critical(f"*****************************")
       self.logger.critical(f"Iteration {i+1}/{self.bo_maxiter}")
@@ -750,14 +753,25 @@ class BOAlgorithm(BOAlgorithmBase):
 
         if self.bnb_affordable_lcb_transfer:
           restart_transfer = self._bnb_affordable_transfer
-
           # AffordableTransfer from the paper: callback describes exactly one GP update.
           self._bnb_affordable_transfer = None
+          
+        bnb.initialize(partition=self.bnb_partition, transfer_lower_bound=restart_transfer)
 
         bnb.initialize(partition=self.bnb_partition, transfer_lower_bound=restart_transfer)
+        n_initial_boxes = len(bnb.leaf_partition.leaves)
         # Run BnB optimization
         best_xopt = bnb.optimize()
         acq_wall_s += perf_counter() - t_acq
+
+        bnb_stats.update(bnb_num_branches=int(bnb.num_branches),
+                         bnb_num_initial_boxes=int(n_initial_boxes),
+                         bnb_time=float(bnb.elapsed_bnb_time),
+                         bnb_gap=float(bnb.final_gap),
+                         bnb_stop_reason=str(bnb.stop_reason),
+                         bnb_certified=bool(bnb.certified),
+                         bnb_ntrain=int(x_train.shape[0]))
+
         self.logger.info(f"BnB nodes explored: {bnb.num_branches}")
         self.logger.info(f"size of BnB queue = {len(bnb.queue)}")
         self.logger.info(f"optimal point = {best_xopt}")
@@ -1052,7 +1066,7 @@ class BOAlgorithm(BOAlgorithmBase):
                 "f_best": (timing_best_f if np.isfinite(timing_best_f) else None),
                 #other
                 "full_retrain": bool(full_retrain)}
-
+      timing.update(bnb_stats)
       self.timing_history.append(timing)
       self.logger.info("BO_TIMING " + json.dumps(timing))
       # end of BO loop 
