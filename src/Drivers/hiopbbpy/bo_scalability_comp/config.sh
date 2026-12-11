@@ -4,6 +4,7 @@ WORKERS=(1 4 16 64)
 KERNELS=(se matern12 matern32 matern52)
 SEEDS=(42 43 44 45 46)
 
+
 # HiOp BO/BnB options
 PROBLEM=TiltedPeriodicTrend
 NX=8
@@ -24,7 +25,15 @@ HIOP_EXTRA=()           # e.g. (--tilted_q 0.25 --tilted_theta 1.0)
 # Slurm options (Dane defaults; adjust to site/allocation)
 PARTITION=pbatch
 ACCOUNT=hiop
-WALLTIME=04:00:00
+
+WALLTIME=04:00:00       # default walltime
+declare -A WALLTIME_BY_P=(
+    [1]=18:00:00
+    [4]=10:00:00
+    [16]=04:00:00
+    [64]=04:00:00
+)
+
 ARRAY_LIMIT=4           # at most this many active jobs PER worker-count array
 EXCLUSIVE=1             # isolate timing runs; set 0 for shared nodes
 MASTER_CPUS=1           # request p + MASTER_CPUS cores

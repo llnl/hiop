@@ -31,9 +31,15 @@ extra=()
 [[ -z $ACCOUNT ]] || extra+=(--account="$ACCOUNT")
 printf 'Campaign: %s\n' "$campaign"
 printf 'Submitting %d runs (%d arrays of %d tasks)\n' "$((n * ${#WORKERS[@]}))" "${#WORKERS[@]}" "$n"
+
+
 for p in "${WORKERS[@]}"; do
+    walltime="${WALLTIME_BY_P[$p]:-$WALLTIME}"
+
+    echo "Submitting p=${p} with walltime=${walltime}"
+
     sbatch --parsable --job-name="bo_scalability_comp_p${p}" \
-        --partition="$PARTITION" --time="$WALLTIME" \
+        --partition="$PARTITION" --time="$walltime" \
         --nodes=1 --ntasks=1 --cpus-per-task="$((p + MASTER_CPUS))" \
         --array="0-$((n-1))%${ARRAY_LIMIT}" \
         --output="$campaign/logs/p${p}_%A_%a.out" \

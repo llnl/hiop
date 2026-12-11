@@ -757,8 +757,6 @@ class BOAlgorithm(BOAlgorithmBase):
           self._bnb_affordable_transfer = None
           
         bnb.initialize(partition=self.bnb_partition, transfer_lower_bound=restart_transfer)
-
-        bnb.initialize(partition=self.bnb_partition, transfer_lower_bound=restart_transfer)
         n_initial_boxes = len(bnb.leaf_partition.leaves)
         # Run BnB optimization
         best_xopt = bnb.optimize()
