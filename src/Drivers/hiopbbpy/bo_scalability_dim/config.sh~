@@ -1,0 +1,33 @@
+# Edit before submission. Match the nx=8 comparison campaign.
+DIMS=(4 6 10 12)
+P=64
+KERNELS=(se matern12 matern32 matern52)
+SEEDS=(42 43 44 45 46)
+
+PROBLEM=TiltedPeriodicTrend
+NSAMPLES=20
+BOITER=30
+NRETRAINGP=1
+OPTMODE=6
+BNBTOL=1e-3
+RELBNBTOL=1e-3
+BNBMAXITER=2000
+BNBMAXTIME=5000
+BATCH_MAX_ADD=1
+WARMSTART=1
+WARMSTART_FACTOR=2
+BO_STOP_TOL=0
+HIOP_EXTRA=()
+
+PARTITION=pbatch
+ACCOUNT=hiop
+WALLTIME=04:00:00
+ARRAY_LIMIT=16             # concurrent jobs per dimension array
+EXCLUSIVE=1
+MASTER_CPUS=1
+SBATCH_EXTRA=()
+SRUN_EXTRA=(--cpu-bind=cores)
+
+DRIVER_DIR=${DRIVER_DIR:-$PWD}
+PYTHON=${PYTHON:-python}
+OUTPUT_ROOT=${OUTPUT_ROOT:-$HERE/results}
