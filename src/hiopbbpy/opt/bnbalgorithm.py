@@ -1525,7 +1525,8 @@ class GPBoundComputationCommon:
             print("is not DCP")
             raise RuntimeError("LCB relaxation is not DCP")
 
-          acqf_L = prob.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, verbose=verbose, tol_gap_abs=opt_tol, tol_gap_rel=opt_rel_tol, max_iter=max_iters)
+          acqf_L = prob.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, verbose=verbose,
+                              tol_gap_abs=opt_tol, tol_gap_rel=opt_rel_tol, max_iter=max_iters, max_threads=1)
           #acqf_L = cp.Problem(cp.Minimize(self.obj2), cons).solve(solver=cp.SCS, verbose=verbose, eps_abs=opt_tol, max_iters=max_iters)
 
           if prob.status != cp.OPTIMAL:

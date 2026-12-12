@@ -15,6 +15,7 @@ seed=${SEEDS[$((id % ns))]}
 # Avoid nested thread parallelism inside the p worker processes.
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export BLIS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+export RAYON_NUM_THREADS=1
 export HIOP_BO_STOP_TOL="$BO_STOP_TOL"
 
 if [[ $WARMSTART == 1 ]]; then

@@ -185,7 +185,7 @@ def main():
     # Each figure has one panel per kernel; use the same axis scales across panels.
     ncols = min(2,len(kernels))
     nrows = (len(kernels)+ncols-1)//ncols
-    fig, axes = plt.subplots(nrows,ncols,figsize=(5.1*ncols,3.5*nrows),squeeze=False,sharey=True)
+    fig, axes = plt.subplots(nrows,ncols,figsize=(5.1*ncols,3.5*nrows),squeeze=False,sharey=False)
     parts = [('acq_wall_s','Acquisition (BnB)'), ('gp','GP training'),
              ('batch_select_wall_s','Batch selection'), ('obj_wall_s','Objective evaluations'), ('other','Other')]
     for ax,k in zip(axes.flat,kernels):
@@ -209,8 +209,8 @@ def main():
     fig.suptitle(f'BO iteration cost vs dimension (p={p})')
     for ext in ('png','pdf'): fig.savefig(out/f'bo_iteration_cost_vs_dimension.{ext}',dpi=250)
     plt.close(fig)
-
-    fig, axes = plt.subplots(nrows,ncols,figsize=(5.1*ncols,3.5*nrows),squeeze=False,sharex=True,sharey=True)
+    
+    fig, axes = plt.subplots(nrows,ncols,figsize=(5.1*ncols,3.5*nrows),squeeze=False,sharex=True,sharey=False)
     for ax,k in zip(axes.flat,kernels):
         ax.set_title(LABELS.get(k,k))
         if (k,dims[0]) not in groups:
