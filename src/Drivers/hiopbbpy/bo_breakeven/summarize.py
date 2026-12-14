@@ -276,4 +276,11 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == 'manuscript':
+        from summarize_manuscript import main as manuscript_main
+        manuscript_main(sys.argv[2:])
+    else:
+        main()
+

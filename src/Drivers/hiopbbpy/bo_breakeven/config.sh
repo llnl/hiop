@@ -2,8 +2,8 @@
 WORKERS=(16 32 64)
 KERNELS=(se matern12 matern32 matern52)  # e.g. (matern32) for only 30 jobs
 SEEDS=(42 43 44 45 46)
-PROBLEM=SparseActive
-NX=10
+PROBLEM=TiltedPeriodicTrend
+NX=6
 NSAMPLES=20
 BOITER=30
 NRETRAINGP=1
