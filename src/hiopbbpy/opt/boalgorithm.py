@@ -774,7 +774,7 @@ class BOAlgorithm(BOAlgorithmBase):
         self.logger.info(f"size of BnB queue = {len(bnb.queue)}")
         self.logger.info(f"optimal point = {best_xopt}")
 
-        self.bo_stop_tol = 0.01
+        self.bo_stop_tol = float(os.environ.get("HIOP_BO_STOP_TOL", "0.01"))
         # BO stopping criterion based on remaining LCB improvement potential and small exploration term
 
         if self.acquisition_type == "LCB" and self.bo_stop_tol > 0.0:

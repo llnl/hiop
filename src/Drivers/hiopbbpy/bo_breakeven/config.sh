@@ -2,8 +2,8 @@
 WORKERS=(16 32 64)
 KERNELS=(se matern12 matern32 matern52)  # e.g. (matern32) for only 30 jobs
 SEEDS=(42 43 44 45 46)
-PROBLEM=Shekel
-NX=4
+PROBLEM=SparseActive
+NX=10
 NSAMPLES=20
 BOITER=30
 NRETRAINGP=1
@@ -11,11 +11,21 @@ OPTMODE=6
 BNBTOL=1e-2
 RELBNBTOL=1e-2
 BNBMAXITER=2000
-BNBMAXTIME=30
+
+# Default BnB time limit (seconds)
+BNBMAXTIME=180
+# Kernel-specific BnB time limits
+declare -A BNBMAXTIME_BY_KERNEL=(
+    [se]=180
+    [matern12]=180
+    [matern32]=180
+    [matern52]=180
+)
+
 BATCH_MAX_ADD=1
 WARMSTART=1
 WARMSTART_FACTOR=2
-BO_STOP_TOL=0  # requires boalgorithm.py to honor HIOP_BO_STOP_TOL
+BO_STOP_TOL=0
 MS_START_FACTOR=4
 MS_BATCH_SIZE=1
 HIOP_EXTRA=()  # e.g. (--bbob_instance 1) or (--tilted_q 0.25)
@@ -25,10 +35,10 @@ MS_EXTRA=()
 # Slurm options, same defaults as bo_scalability_comp.
 PARTITION=pbatch
 ACCOUNT=hiop
-WALLTIME=03:00:00
+WALLTIME=04:00:00
 MS_WALLTIME=01:00:00
 # Override BnB walltime by worker count if needed.
-declare -A WALLTIME_BY_P=([16]=03:00:00 [32]=02:00:00 [64]=02:00:00)
+declare -A WALLTIME_BY_P=([16]=04:00:00 [32]=03:30:00 [64]=03:00:00)
 ARRAY_LIMIT=20  # per worker-count/algorithm array
 EXCLUSIVE=1
 MASTER_CPUS=1

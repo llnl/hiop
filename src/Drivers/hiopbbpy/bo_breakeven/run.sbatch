@@ -11,6 +11,9 @@ id=${SLURM_ARRAY_TASK_ID:?Missing array task ID}
 ns=${#SEEDS[@]}
 kernel=${KERNELS[$((id / ns))]}
 seed=${SEEDS[$((id % ns))]}
+# Select kernel-specific BnB time limit
+bnbmaxtime=${BNBMAXTIME_BY_KERNEL[$kernel]:-$BNBMAXTIME}
+
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export BLIS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 export RAYON_NUM_THREADS=1
@@ -40,7 +43,7 @@ srun -N 1 -n 1 -c "${SLURM_CPUS_PER_TASK}" "${SRUN_EXTRA[@]}" \
   --nsamples "$NSAMPLES" --boiter "$BOITER" --gp_kernel "$kernel" --seed "$seed" \
   --nretraingp "$NRETRAINGP" --optmode "$OPTMODE" \
   --bnbtol "$BNBTOL" --relbnbtol "$RELBNBTOL" \
-  --bnbmaxiter "$BNBMAXITER" --bnbmaxtime "$BNBMAXTIME" \
+  --bnbmaxiter "$BNBMAXITER" --bnbmaxtime "$bnbmaxtime" \
   --num_workers "$p" "${method[@]}" \
   --no-save_data --no-make_plts --no-mpimode "${HIOP_EXTRA[@]}" \
   --bo_timing_file "$csv"

@@ -9,7 +9,7 @@ DRIVER_DIR=$(cd -- "$DRIVER_DIR" && pwd)
 PYTHON=$(command -v "$PYTHON")
 mkdir -p "$OUTPUT_ROOT"
 OUTPUT_ROOT=$(cd -- "$OUTPUT_ROOT" && pwd)
-campaign=$(mktemp -d "$OUTPUT_ROOT/bo_breakeven_$(date +%Y%m%d_%H%M%S)_XXXXXX")
+campaign=$(mktemp -d "$OUTPUT_ROOT/bo_breakeven_${PROBLEM}_d${NX}_$(date +%Y%m%d_%H%M%S)_XXXXXX")
 mkdir -p "$campaign/timings" "$campaign/logs"
 cp "$HERE/config.sh" "$HERE/run.sbatch" "$HERE/summarize.py" "$campaign/"
 printf '%s\n' "$DRIVER_DIR" > "$campaign/driver_dir.txt"
@@ -38,7 +38,7 @@ for p in "${WORKERS[@]}"; do
   for algo in bnb multistart; do
     walltime=${WALLTIME_BY_P[$p]:-$WALLTIME}
     [[ $algo == bnb ]] || walltime=$MS_WALLTIME
-    sbatch --parsable --job-name="bo_breakeven_${algo}_p${p}" \
+    sbatch --parsable --job-name="be_${PROBLEM}_d${NX}_${algo}_p${p}" \
       --partition="$PARTITION" --time="$walltime" \
       --nodes=1 --ntasks=1 --cpus-per-task="$((p+MASTER_CPUS))" \
       --array="0-$((n-1))%${ARRAY_LIMIT}" \
