@@ -48,7 +48,7 @@ def read_list(path):
     return paths
 
 
-def relative_targets(bnb, ms, alphas, args):
+def relative_targets_previous(bnb, ms, alphas, args):
     """One robust break-even score for each prescribed improvement level."""
     bh, mh = bnb['hits'], ms['hits']
     f0, fend = mh[0].f_best, mh[-1].f_best
@@ -76,18 +76,84 @@ def relative_targets(bnb, ms, alphas, args):
                    bnb_waves=b.waves if b else None, ms_waves=m.waves,
                    bnb_evals=b.evals if b else None, ms_evals=m.evals)
 
+def relative_targets(bnb, ms, alphas, args):
+    """Robust break-even scores for relative improvement targets."""
 
-def weighted_scores(rows):
-    """Equal seed weights, equal target weights within each informative seed."""
+    bh, mh = bnb['hits'], ms['hits']
+
+    f0 = mh[0].f_best
+    fb = bh[-1].f_best
+    fm = mh[-1].f_best
+
+    if not math.isclose(bh[0].f_best, f0, rel_tol=args.rtol, abs_tol=args.atol):
+        raise ValueError('initial incumbents differ')
+
+    # Symmetric or original MS-based reference
+    fref = min(fb, fm) if args.target_reference == 'best' else fm
+
+    for alpha in alphas:
+
+        z = fref if alpha == 1 else (1-alpha)*f0 + alpha*fref
+
+        b = first_hit(bh, z, args)
+        m = first_hit(mh, z, args)
+
+        if ((b is not None and b.iteration == 0) or (m is not None and m.iteration == 0)):
+            # Trivial target within initialization tolerance
+            attainment = 'initial_only'
+            status = 'initial_only'
+            tau = None
+
+        elif b is None and m is None:
+            raise ValueError('reference target unexpectedly unattained by both')
+
+        elif m is None:
+            # BnB reaches an objective quality not attained by MS
+            attainment = 'bnb_only'
+            status = 'bnb_only'
+            tau = 0.0
+
+        elif b is None:
+            # MS reaches an objective quality not attained by BnB
+            attainment = 'ms_only'
+            status = 'not_reached'
+            tau = INF
+
+        else:
+            # Both algorithms reach the target
+            attainment = 'both'
+            status, lo, hi = compare(b, m)
+
+            # Robust threshold: BnB remains competitive
+            # for all evaluation costs above tau.
+            tau = lo if hi == INF else INF
+
+        yield dict(alpha=alpha, target=z, f_initial=f0, f_ms_final=fm, f_bnb_final=fb, f_reference=fref,
+            target_reference=args.target_reference, attainment=attainment, status=status, tau_s=tau,
+            bnb_iteration=b.iteration if b is not None else None,
+            ms_iteration=m.iteration if m is not None else None,
+            bnb_time_s=b.time if b is not None else None,
+            ms_time_s=m.time if m is not None else None,
+            bnb_waves=b.waves if b is not None else None,
+            ms_waves=m.waves if m is not None else None,
+            bnb_evals=b.evals if b is not None else None,
+            ms_evals=m.evals if m is not None else None)
+
+def weighted_records(rows):
     by_seed = defaultdict(list)
+
     for r in rows:
         if r['tau_s'] is not None:
-            by_seed[r['seed']].append(r['tau_s'])
-    if not by_seed:
-        return []
-    return [(tau, Fraction(1, len(by_seed)*len(scores)))
-            for scores in by_seed.values() for tau in scores]
+            by_seed[r['seed']].append(r)
+    return [(r, Fraction(1, len(by_seed)*len(records))) for records in by_seed.values() for r in records]
 
+def weighted_scores(rows):
+    return [(r['tau_s'], w) for r, w in weighted_records(rows)]
+
+def attainment_fraction(weighted, kind):
+    if not weighted:
+        return None
+    return float(sum(w for r, w in weighted if r['attainment'] == kind))
 
 def quantile(scores, q):
     """Inverse empirical CDF, including +inf, without interpolation."""
@@ -159,23 +225,36 @@ def collect(args, dest):
                 for r in relative_targets(b, m, args.alpha, args):
                     rows.append(dict(**base, kernel=kernel, p=p, seed=seed, **r))
             all_rows.extend(rows)
-            dist = weighted_scores(rows)
+
+            weighted = weighted_records(rows)
+            dist = [(r['tau_s'], w) for r, w in weighted]
             scores[case, kernel, p] = dist
+            rho_bnb_only = attainment_fraction(weighted, 'bnb_only')
+            rho_ms_only = attainment_fraction(weighted, 'ms_only')
+            rho_both = attainment_fraction(weighted, 'both')
+            
             informative = {r['seed'] for r in rows if r['tau_s'] is not None}
             summaries.append(dict(**base, kernel=kernel, p=p,
-                nsamples=nsamples, bo_maxiter=budget,
-                expected_seeds=len(groups.get(c, set())), valid_pairs=len(valid[c]),
-                common_pairs=len(common), informative_seeds=len(informative),
-                no_improvement_seeds=len(common)-len(informative),
-                informative_targets=sum(r['tau_s'] is not None for r in rows),
-                initial_only_targets=sum(r['status']=='initial_only' for r in rows),
-                not_reached=sum(r['status']=='not_reached' for r in rows),
-                no_eventual_advantage=sum(r['status'] in ('never','below_threshold') for r in rows),
-                tau50_s=quantile(dist, Fraction(1,2)),
-                tau75_s=quantile(dist, Fraction(3,4)),
-                finite_fraction=coverage(dist),
-                reference_tau_s=args.reference_tau,
-                coverage_at_reference=coverage(dist,args.reference_tau)))
+                                  nsamples=nsamples, bo_maxiter=budget,
+                                  expected_seeds=len(groups.get(c, set())), valid_pairs=len(valid[c]),
+                                  common_pairs=len(common), informative_seeds=len(informative),
+                                  no_improvement_seeds=len(common)-len(informative),
+                                  informative_targets=sum(r['tau_s'] is not None for r in rows),
+                                  initial_only_targets=sum(r['status']=='initial_only' for r in rows),
+                                  not_reached=sum(r['status']=='not_reached' for r in rows),
+                                  no_eventual_advantage=sum(r['status'] in ('never','below_threshold') for r in rows),
+                                  tau50_s=quantile(dist, Fraction(1,2)),
+                                  tau75_s=quantile(dist, Fraction(3,4)),
+                                  finite_fraction=coverage(dist),
+                                  reference_tau_s=args.reference_tau,
+                                  coverage_at_reference=coverage(dist,args.reference_tau),
+                                  target_reference=args.target_reference,
+                                  bnb_only_fraction=rho_bnb_only,
+                                  ms_only_fraction=rho_ms_only,
+                                  both_fraction=rho_both,
+                                  bnb_only_targets=sum(r['attainment'] == 'bnb_only' for r in rows),
+                                  ms_only_targets=sum(r['attainment'] == 'ms_only' for r in rows),
+                                  both_targets=sum(r['attainment'] == 'both' for r in rows)))
     save_csv(dest/'run_status.csv', diagnostics, DIAG_FIELDS)
     save_csv(dest/'relative_targets.csv', all_rows, TARGET_FIELDS)
     save_csv(dest/'configuration_summary.csv', summaries, SUMMARY_FIELDS)
@@ -214,6 +293,11 @@ SUMMARY_FIELDS = BASE_FIELDS+['kernel','p','nsamples','bo_maxiter','expected_see
 SETTING_FIELDS = ['nsamples','bo_maxiter','n_obj_workers','n_start','batch_size','batch_type','bnbmaxtime',
     'bnbmaxiter','bnbtol','relbnbtol','optmode','nretraingp','bnb_warmstart','bnb_warmstart_nodes','bnb_batch_max_add']
 
+TARGET_FIELDS += ['f_bnb_final', 'f_reference', 'target_reference', 'attainment']
+
+SUMMARY_FIELDS += ['target_reference', 'bnb_only_fraction', 'ms_only_fraction', 'both_fraction', 'bnb_only_targets',
+                   'ms_only_targets', 'both_targets']
+
 
 def number(x, tex=False):
     if math.isinf(x):
@@ -234,8 +318,17 @@ def escape_tex(s):
                '{':r'\{','}':r'\}','\\':r'\textbackslash{}','~':r'\textasciitilde{}','^':r'\textasciicircum{}'}
     return ''.join(mapping.get(c,c) for c in s)
 
+def table_cell(r, supplement=False, tex=False, coverage_at=None, attainment=False):    
+    if attainment:
+        seeds = (f"{r['informative_seeds']}/" f"{r['common_pairs']}")
 
-def table_cell(r, supplement=False, tex=False, coverage_at=None):
+        if r['bnb_only_fraction'] is None:
+            dash = r'\textemdash{}' if tex else '-'
+            return f'{dash} [{seeds}]'
+        b = percent(r['bnb_only_fraction'])
+        m = percent(r['ms_only_fraction'])
+        return f'{b} / {m} [{seeds}]'
+
     if r['tau50_s'] is None:
         return r'\textemdash{}' if tex else '-'
     s = number(r['tau50_s'], tex)
@@ -246,7 +339,9 @@ def table_cell(r, supplement=False, tex=False, coverage_at=None):
     return '$'+s+'$' if tex else s
 
 
-def make_table(path, cases, ps, summary, args, supplement=False):
+def make_table(path, cases, ps, summary, args, supplement=False, attainment=False):
+    if attainment:
+        measure = ('BnB-only % / MS-only % ' '[informative/paired seeds]')
     lookup = {(r['problem'],r['nx'],r['kernel'],r['p']):r for r in summary}
     coverage_at = None if supplement or not args.main_at_reference else args.reference_tau
     measure = ('median / upper-quartile [finite thresholds]' if supplement else
@@ -258,8 +353,11 @@ def make_table(path, cases, ps, summary, args, supplement=False):
         for p in ps:
             rows = [lookup[name,nx,k,p] for k in KERNELS]
             label = f'{name}-{nx}'
-            console.append([label,str(p)]+[table_cell(r,supplement,False,coverage_at) for r in rows])
-            latex.append([escape_tex(label),str(p)]+[table_cell(r,supplement,True,coverage_at) for r in rows])
+            #console.append([label,str(p)]+[table_cell(r,supplement,False,coverage_at) for r in rows])
+            #latex.append([escape_tex(label),str(p)]+[table_cell(r,supplement,True,coverage_at) for r in rows])
+            console.append([label, str(p)] + [table_cell(r, supplement, False, coverage_at, attainment) for r in rows])
+            latex.append([escape_tex(label), str(p)] + [table_cell(r, supplement, True, coverage_at, attainment) for r in rows])
+            
     widths = [max(len(r[j]) for r in [headers]+console) for j in range(len(headers))]
     print(f'\n{path.stem}: {measure}; seconds per black-box evaluation')
     for row in [headers]+console:
@@ -269,9 +367,27 @@ def make_table(path, cases, ps, summary, args, supplement=False):
                'Median robust break-even costs in seconds, with the percentage of finite thresholds in brackets.'
                if coverage_at is None else
                f'Median robust break-even costs in seconds, with coverage at {coverage_at:g} seconds in brackets.')
-    caption += ' Infinite thresholds are retained. A dash denotes no informative targets.'
-    lines = [r'\begin{table}[t]',r'\centering',r'\small',
-             r'\caption{'+caption+'}',r'\label{tab:'+('breakeven-supp' if supplement else 'breakeven-main')+'}',
+    #caption += ' Infinite thresholds are retained. A dash denotes no informative targets.'
+    if attainment:
+        caption = ('Percentages of targets attained exclusively by '
+                   'BnB-CV and multistart, respectively. '
+                   'Bracketed values give the number of informative '
+                   'paired seeds relative to all included paired seeds.')
+    else:
+        caption += (' Infinite thresholds are retained. '
+                    'A dash denotes no informative targets. '
+                    'Zero thresholds include targets attained '
+                    'exclusively by BnB-CV.')
+
+    if args.target_reference == 'best':
+        caption += (' Targets are defined relative to the best '
+                    'final incumbent attained by either algorithm.')
+    else:
+        caption += ' Targets are defined relative to the final multistart incumbent.'
+    table_label = 'breakeven-attainment' if attainment else 'breakeven-supp' if supplement else 'breakeven-main'
+    
+    lines = [r'\begin{table}[t]',r'\centering',r'\small', r'\caption{'+caption+'}',
+             r'\label{tab:' + table_label + '}', #r'\label{tab:'+('breakeven-supp' if supplement else 'breakeven-main')+'}',
              r'\begin{tabular}{lrrrrr}',r'\toprule',
              ' & '.join(['Problem','$p$',*TEX_LABELS])+r' \\',r'\midrule']
     for i,row in enumerate(latex):
@@ -305,38 +421,65 @@ def profile_points(dist, xmin, xmax):
     return xs,ys
 
 
-def make_figure(dest, cases, scores, args):
+def make_figure(dest, cases, scores, args, summary):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
+    lookup = {(r['problem'], r['nx'], r['kernel'], r['p']): r for r in summary}
+    
     fig, axes = plt.subplots(2,2,figsize=(7.2,4.8),sharex=True,sharey=True)
     data = []
     for ax,kernel,label in zip(axes.flat,KERNELS,LABELS):
-        for j,p in enumerate(args.p):
-            dist = profile_distribution(cases,scores,kernel,p)
-            xs,ys = profile_points(dist,args.tau_min,args.tau_max)
-            ax.step(xs,[100*y for y in ys],where='post',label=f'$p={p}$',
-                    linewidth=1.7,linestyle=('-','--','-.',':')[j%4])
-            # Export exact full CDF, not just the visible portion. Include 0.
-            fullmax = max([0.,* [t for t,_ in dist if math.isfinite(t)]])
-            tx,ty = profile_points(dist,0.,fullmax)
-            data.extend(dict(kernel=kernel,p=p,tau_s=x,coverage=y,problems=len(cases),
-                             finite_fraction=coverage(dist)) for x,y in zip(tx,ty))
+        for j, p in enumerate(args.p):
+
+            dist = profile_distribution(cases, scores, kernel, p)
+
+            # Equal problem weights, consistent with the profile
+            rho_b = sum(lookup[name, nx, kernel, p]['bnb_only_fraction'] for name, nx in cases) / len(cases)
+            rho_m = sum(lookup[name, nx, kernel, p]['ms_only_fraction'] for name, nx in cases) / len(cases)
+
+            xs, ys = profile_points(dist, args.tau_min, args.tau_max)
+
+            line, = ax.step(xs, [100*y for y in ys], where='post', label=f'$p={p}$', linewidth=1.7,
+                            linestyle=('-', '--', '-.', ':')[j % 4])
+
+            # Optional horizontal attainment baseline
+            if args.show_attainment:
+                ax.axhline(100*rho_b, color=line.get_color(), linestyle=':', linewidth=1.0, alpha=0.8)
+
+            # Export the complete empirical CDF and its decomposition
+            fullmax = max([0.] + [t for t, _ in dist if math.isfinite(t)])
+
+            tx, ty = profile_points(dist, 0., fullmax)
+
+            data.extend(dict(kernel=kernel, p=p, tau_s=x, coverage=y, both_coverage=max(0., y-rho_b),
+                             bnb_only_fraction=rho_b, ms_only_fraction=rho_m, problems=len(cases),
+                             finite_fraction=coverage(dist), target_reference=args.target_reference)
+                        for x, y in zip(tx, ty))
         ax.set_title(label,fontsize=10)
         ax.set_xscale('log')
         ax.set_xlim(args.tau_min,args.tau_max)
         ax.set_ylim(0,100)
         ax.set_yticks([0,25,50,75,100])
         ax.grid(axis='y',alpha=.25)
+
+
     handles, labels = axes.flat[0].get_legend_handles_labels()
-    fig.legend(handles,labels,loc='upper center',ncol=len(args.p),frameon=False)
-    fig.supxlabel(r'Black-box evaluation cost $\tau$ (s)',fontsize=11)
-    fig.supylabel('Targets with robust break-even (%)',fontsize=11)
-    fig.tight_layout(rect=(.035,.035,1,.92))
+
+    fig.legend(handles, labels, loc='upper center', ncol=len(args.p), frameon=False,
+               title=('Dotted horizontal lines: BnB-only attainment' if args.show_attainment else None))
+    fig.supxlabel(r'Black-box evaluation cost $\tau$ (s)', fontsize=11)
+    fig.supylabel('Targets with robust break-even (%)', fontsize=11)
+    fig.tight_layout(rect=(.035, .035, 1, .88 if args.show_attainment else .92))
+
     fig.savefig(dest/'breakeven_profiles.pdf',bbox_inches='tight')
     fig.savefig(dest/'breakeven_profiles.png',dpi=300,bbox_inches='tight')
     plt.close(fig)
-    save_csv(dest/'profile_points.csv',data,['kernel','p','tau_s','coverage','problems','finite_fraction'])
+
+    save_csv(dest/'profile_points.csv', data,
+             ['kernel', 'p', 'tau_s', 'coverage', 'both_coverage', 'bnb_only_fraction',
+              'ms_only_fraction', 'problems', 'finite_fraction', 'target_reference'])
+    #save_csv(dest/'profile_points.csv',data,['kernel','p','tau_s','coverage','problems','finite_fraction'])
 
 
 def main(argv=None):
@@ -355,6 +498,10 @@ def main(argv=None):
     parser.add_argument('--tau-min',type=float,default=.01)
     parser.add_argument('--tau-max',type=float,default=3600.)
     parser.add_argument('--outdir',type=Path,default=Path('manuscript_breakeven'))
+    parser.add_argument('--target-reference', choices=('best', 'ms'), default='best',
+                        help='Define targets using the best final incumbent of either algorithm, or only the MS incumbent')
+    parser.add_argument('--show-attainment', action='store_true', help='Show BnB-only attainment fractions in profile plots')
+    
     args = parser.parse_args(argv)
     args.p = sorted(set(args.p))
     args.table_p = sorted(set(args.table_p or args.p))
@@ -371,14 +518,24 @@ def main(argv=None):
     dest.mkdir(parents=True,exist_ok=True)
     # Remove old figure/tables if this invocation fails before replacing them.
     for filename in ('main_table.tex','supplementary_table.tex','breakeven_profiles.pdf',
-                     'breakeven_profiles.png','profile_points.csv'):
+                     'breakeven_profiles.png','profile_points.csv','supplementary_attainment.tex'):
         (dest/filename).unlink(missing_ok=True)
     try:
         cases, plot_cases, summary, scores = collect(args,dest)
         print(f'Model: {args.mode}; improvement levels: {args.alpha}; first hit at batch completion; initialization excluded.')
-        make_table(dest/'main_table.tex',cases,args.table_p,summary,args)
-        make_table(dest/'supplementary_table.tex',cases,args.p,summary,args,supplement=True)
-        make_figure(dest,plot_cases,scores,args)
+        #make_table(dest/'main_table.tex',cases,args.table_p,summary,args)
+        #make_table(dest/'supplementary_table.tex',cases,args.p,summary,args,supplement=True)
+        #make_figure(dest,plot_cases,scores,args)
+
+        print(f'Target reference: {args.target_reference}')
+        # Main manuscript table
+        make_table(dest/'main_table.tex', cases, args.table_p, summary, args)
+        # Supplementary break-even table
+        make_table(dest/'supplementary_table.tex', cases, args.p, summary, args, supplement=True)
+        # Supplementary attainment table
+        make_table(dest/'supplementary_attainment.tex', cases, args.p, summary, args, attainment=True)
+        # Aggregate break-even profiles
+        make_figure(dest, plot_cases, scores, args, summary)
     except (ValueError,OSError,KeyError) as exc:
         parser.exit(1,f'ERROR: {exc}\n')
     # Make seed coverage explicit in the terminal, not just in the audit CSV.
