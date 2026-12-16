@@ -168,7 +168,148 @@ def _greedy_condvar(cov, q, noise_variance=0.0, variance_rtol=1.e-10):
       
       
   return np.asarray(selected, dtype=int), np.asarray(selected_var)
-  
+
+def select_cv_batch(acqf, X, q, *, lower_bound=None, incumbent_first=False, delta=None,
+                      noise_variance=0.0, duplicate_tol=1.e-8, variance_rtol=1.e-10,
+                      exclude_training=True, is_feasible=None, exclude_points=None,
+                      require_full=False):
+  """Select an LCB-CV batch from a finite candidate set.
+
+  For BnB, incumbent_first=True preserves the BnB incumbent.
+  For multistart, the best feasible candidate is determined
+  by reevaluating the LCB over the candidate set.
+
+  lower_bound is optional. Without it, no global acquisition
+  suboptimality certificate is reported.
+  """
+
+  if not isinstance(acqf, LCBacquisition):
+    raise TypeError("Conditional-variance batching requires LCB")
+  if (isinstance(q, bool) or not isinstance(q, (int, np.integer)) or q < 1):
+    raise ValueError("q must be a positive integer")
+  if any(not np.isfinite(v) or v < 0.0 for v in (noise_variance, duplicate_tol, variance_rtol)):
+    raise ValueError("Noise and tolerances must be nonnegative")
+
+  gpsurrogate = acqf.gpsurrogate
+  X = np.atleast_2d(np.asarray(X, dtype=float))
+  raw_candidate_count = len(X)
+  bounds = np.asarray(gpsurrogate.xlimits, dtype=float)
+  lo, hi = bounds[:, 0], bounds[:, 1]
+
+  if len(X) == 0 or X.shape[1] != len(lo):
+    raise ValueError("Invalid candidate array")
+
+  # Remove exact duplicates, preserving input order.
+  _, ii = np.unique(X, axis=0, return_index=True)
+  X = X[np.sort(ii)]
+
+  # Remove invalid or out-of-bounds candidates.
+  valid = np.all(np.isfinite(X) & (X >= lo) & (X <= hi), axis=1)
+
+  if incumbent_first and not valid[0]:
+    raise RuntimeError("Invalid BnB incumbent")
+
+  X = X[valid]
+
+  if len(X) == 0:
+    raise RuntimeError("No valid CV candidates")
+
+  # Reevaluate the LCB using the current GP.
+  # Chunk predictions to limit temporary storage.
+  values = np.concatenate([np.asarray(acqf.evaluate(X[k:k+512]), dtype=float).reshape(-1)
+                           for k in range(0, len(X), 512)])
+  eligible = np.isfinite(values)
+  if is_feasible is not None:
+    feasible = np.asarray(is_feasible(X), dtype=bool).reshape(-1)
+    if feasible.size != len(X):
+      raise ValueError("is_feasible must return one Boolean per point")
+    eligible &= feasible
+
+  if not np.any(eligible):
+    raise RuntimeError("No feasible finite CV candidates")
+
+  # Identify the acquisition incumbent.
+  if incumbent_first:
+    incumbent = 0
+    if not eligible[incumbent]:
+      raise RuntimeError("Invalid or infeasible BnB incumbent")
+  else:
+    incumbent = int(np.argmin(np.where(eligible, values, np.inf)))
+
+  U = float(values[incumbent])
+  L = (np.nan if lower_bound is None else float(lower_bound))
+
+  if delta is None:
+    if not np.isfinite(L) or L > U:
+      raise ValueError("Set delta explicitly; no consistent finite BnB gap")
+    delta = U - L
+
+  delta = float(delta)
+
+  if not np.isfinite(delta) or delta < 0.0:
+    raise ValueError("delta must be finite and nonnegative")
+
+  # Section 4.1: near-optimal LCB candidate pool.
+  keep = eligible & (values <= U + delta)
+  near_optimal_count = int(np.count_nonzero(keep))
+  # Domain-normalized coordinates for duplicate checks.
+  width = np.where(hi > lo, hi - lo, 1.0)
+  Xunit = (X - lo) / width
+
+  # Optionally exclude previously evaluated points.
+  if exclude_training:
+    old = np.asarray(gpsurrogate.training_x, dtype=float)
+    if exclude_points is not None:
+      extra = np.atleast_2d(np.asarray(exclude_points, dtype=float))
+      if extra.shape[1] != X.shape[1]:
+        raise ValueError("exclude_points has incompatible dimension")
+      old = np.vstack([old, extra])
+    distance, _ = cKDTree((old - lo) / width).query(Xunit, p=np.inf)
+
+    keep &= distance > duplicate_tol
+
+    # Preserve the incumbent, as in existing BnB-CV.
+    keep[incumbent] = True
+
+  # Prefer the incumbent, then order by increasing LCB.
+  order = np.flatnonzero(keep)
+  order = order[np.argsort(values[order], kind="stable")]
+  order = np.r_[incumbent, order[order != incumbent]]
+
+  # Remove near-duplicates, retaining the candidate
+  # with the better LCB (or the incumbent).
+  tree = cKDTree(Xunit[order])
+
+  blocked = np.zeros(len(order), dtype=bool)
+  unique = []
+
+  for i in range(len(order)):
+    if not blocked[i]:
+      unique.append(int(order[i]))
+      neighbors = tree.query_ball_point(Xunit[order[i]], duplicate_tol, p=np.inf)
+      blocked[neighbors] = True
+
+  pool = np.asarray(unique, dtype=int)
+
+  # Greedy conditional posterior variance selection.
+  cov = _BatchKrigingCovariance(gpsurrogate, X[pool])
+  selected, conditional_var = _greedy_condvar(cov, q, noise_variance, variance_rtol)
+  chosen = pool[selected]
+  if require_full and len(chosen) < q:
+    raise RuntimeError(f"Only {len(chosen)} nonredundant points "
+                       f"for requested q={q}; increase delta")
+
+  # No global suboptimality certificate for multistart.
+  bounds_valid = (np.isfinite(L) and L <= np.min(values[np.isfinite(values)]))
+  info = dict(raw_candidate_count=raw_candidate_count, candidate_count=len(X),
+              near_optimal_count=near_optimal_count, pool_size=len(pool),
+              requested=q, returned=len(chosen), delta=delta, incumbent_lcb=U,
+              lower_bound=L, incumbent_in_batch=bool(incumbent in chosen),
+              lcb=values[chosen].copy(), conditional_variance=conditional_var,
+              lcb_suboptimality_bound=(values[chosen] - L if bounds_valid else np.full(len(chosen), np.nan)))
+
+  return X[chosen].copy(), info
+
 def dist_to_corner(l, u, x):
   box = np.array([l, u])
   return np.linalg.norm(np.min(np.abs(box - x), axis=0))
@@ -2716,147 +2857,6 @@ class BnBAlgorithm(GPBoundComputationCommon, BnBAlgorithmBase):
       x = np.asarray(node.aq_U_x, dtype=float).reshape(-1)
       if np.all(np.isfinite(x)):
         self._batch_candidates[tuple(x)] = x.copy()
-
-def select_cv_batch(acqf, X, q, *, lower_bound=None, incumbent_first=False, delta=None,
-                    noise_variance=0.0, duplicate_tol=1.e-8, variance_rtol=1.e-10,
-                    exclude_training=True, is_feasible=None, exclude_points=None,
-                    require_full=False):
-  """Select an LCB-CV batch from a finite candidate set.
-
-  For BnB, incumbent_first=True preserves the BnB incumbent.
-  For multistart, the best feasible candidate is determined
-  by reevaluating the LCB over the candidate set.
-
-  lower_bound is optional. Without it, no global acquisition
-  suboptimality certificate is reported.
-  """
-
-  if not isinstance(acqf, LCBacquisition):
-    raise TypeError("Conditional-variance batching requires LCB")
-  if (isinstance(q, bool) or not isinstance(q, (int, np.integer)) or q < 1):
-    raise ValueError("q must be a positive integer")
-  if any(not np.isfinite(v) or v < 0.0 for v in (noise_variance, duplicate_tol, variance_rtol)):
-    raise ValueError("Noise and tolerances must be nonnegative")
-
-  gpsurrogate = acqf.gpsurrogate
-  X = np.atleast_2d(np.asarray(X, dtype=float))
-  raw_candidate_count = len(X)
-  bounds = np.asarray(gpsurrogate.xlimits, dtype=float)
-  lo, hi = bounds[:, 0], bounds[:, 1]
-
-  if len(X) == 0 or X.shape[1] != len(lo):
-    raise ValueError("Invalid candidate array")
-
-  # Remove exact duplicates, preserving input order.
-  _, ii = np.unique(X, axis=0, return_index=True)
-  X = X[np.sort(ii)]
-
-  # Remove invalid or out-of-bounds candidates.
-  valid = np.all(np.isfinite(X) & (X >= lo) & (X <= hi), axis=1)
-
-  if incumbent_first and not valid[0]:
-    raise RuntimeError("Invalid BnB incumbent")
-
-  X = X[valid]
-
-  if len(X) == 0:
-    raise RuntimeError("No valid CV candidates")
-
-  # Reevaluate the LCB using the current GP.
-  # Chunk predictions to limit temporary storage.
-  values = np.concatenate([np.asarray(acqf.evaluate(X[k:k+512]), dtype=float).reshape(-1)
-                           for k in range(0, len(X), 512)])
-  eligible = np.isfinite(values)
-  if is_feasible is not None:
-    feasible = np.asarray(is_feasible(X), dtype=bool).reshape(-1)
-    if feasible.size != len(X):
-      raise ValueError("is_feasible must return one Boolean per point")
-    eligible &= feasible
-
-  if not np.any(eligible):
-    raise RuntimeError("No feasible finite CV candidates")
-
-  # Identify the acquisition incumbent.
-  if incumbent_first:
-    incumbent = 0
-    if not eligible[incumbent]:
-      raise RuntimeError("Invalid or infeasible BnB incumbent")
-  else:
-    incumbent = int(np.argmin(np.where(eligible, values, np.inf)))
-
-  U = float(values[incumbent])
-  L = (np.nan if lower_bound is None else float(lower_bound))
-
-  if delta is None:
-    if not np.isfinite(L) or L > U:
-      raise ValueError("Set delta explicitly; no consistent finite BnB gap")
-    delta = U - L
-
-  delta = float(delta)
-
-  if not np.isfinite(delta) or delta < 0.0:
-    raise ValueError("delta must be finite and nonnegative")
-
-  # Section 4.1: near-optimal LCB candidate pool.
-  keep = eligible & (values <= U + delta)
-  near_optimal_count = int(np.count_nonzero(keep))
-  # Domain-normalized coordinates for duplicate checks.
-  width = np.where(hi > lo, hi - lo, 1.0)
-  Xunit = (X - lo) / width
-
-  # Optionally exclude previously evaluated points.
-  if exclude_training:
-    old = np.asarray(gpsurrogate.training_x, dtype=float)
-    if exclude_points is not None:
-      extra = np.atleast_2d(np.asarray(exclude_points, dtype=float))
-      if extra.shape[1] != X.shape[1]:
-        raise ValueError("exclude_points has incompatible dimension")
-      old = np.vstack([old, extra])
-    distance, _ = cKDTree((old - lo) / width).query(Xunit, p=np.inf)
-
-    keep &= distance > duplicate_tol
-
-    # Preserve the incumbent, as in existing BnB-CV.
-    keep[incumbent] = True
-
-  # Prefer the incumbent, then order by increasing LCB.
-  order = np.flatnonzero(keep)
-  order = order[np.argsort(values[order], kind="stable")]
-  order = np.r_[incumbent, order[order != incumbent]]
-
-  # Remove near-duplicates, retaining the candidate
-  # with the better LCB (or the incumbent).
-  tree = cKDTree(Xunit[order])
-
-  blocked = np.zeros(len(order), dtype=bool)
-  unique = []
-
-  for i in range(len(order)):
-    if not blocked[i]:
-      unique.append(int(order[i]))
-      neighbors = tree.query_ball_point(Xunit[order[i]], duplicate_tol, p=np.inf)
-      blocked[neighbors] = True
-
-  pool = np.asarray(unique, dtype=int)
-
-  # Greedy conditional posterior variance selection.
-  cov = _BatchKrigingCovariance(gpsurrogate, X[pool])
-  selected, conditional_var = _greedy_condvar(cov, q, noise_variance, variance_rtol)
-  chosen = pool[selected]
-  if require_full and len(chosen) < q:
-    raise RuntimeError(f"Only {len(chosen)} nonredundant points "
-                       f"for requested q={q}; increase delta")
-
-  # No global suboptimality certificate for multistart.
-  bounds_valid = (np.isfinite(L) and L <= np.min(values[np.isfinite(values)]))
-  info = dict(raw_candidate_count=raw_candidate_count, candidate_count=len(X),
-              near_optimal_count=near_optimal_count, pool_size=len(pool),
-              requested=q, returned=len(chosen), delta=delta, incumbent_lcb=U,
-              lower_bound=L, incumbent_in_batch=bool(incumbent in chosen),
-              lcb=values[chosen].copy(), conditional_variance=conditional_var,
-              lcb_suboptimality_bound=(values[chosen] - L if bounds_valid else np.full(len(chosen), np.nan)))
-
-  return X[chosen].copy(), info
 
   def select_batch_condvar(self, q, *, delta=None, noise_variance=0.0, duplicate_tol=1.e-8,
                            variance_rtol=1.e-10, exclude_training=True, is_feasible=None,

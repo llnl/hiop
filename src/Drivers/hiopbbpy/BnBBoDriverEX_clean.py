@@ -484,15 +484,15 @@ if __name__ == "__main__":
   if BnB:
     options['opt_solver'] = 'BnB'
     options['solver_options'] = bnb_solver_options
-    # Common CV batch settings for BnB and multistart
-    if BnB or args.ms_cv:
-      options['bnb_batch_method'] = "conditional_variance" #CV
-      options['bnb_batch_options'] = { args.cv_delta: 0.25, # absolute; None uses the final absolute BnB gap 
-                                     "noise_variance": 0.0,
-                                     "duplicate_tol": args.cv_duplicate_tol, #duplicates and training points exclusion radius
-                                     "variance_rtol": args.cv_variance_rtol, #min variance for selecting batch candidates with CV 
-                                     "exclude_training": args.cv_exclude_training,
-                                     "require_full": False}  # error out if batch_size cannot be honored #fixme remove this
+  # Common CV batch settings for BnB and multistart
+  if BnB or args.ms_cv:
+    options['bnb_batch_method'] = "conditional_variance"    #CV
+    options['bnb_batch_options'] = {"delta": args.cv_delta, # absolute; None uses the final absolute BnB gap 
+                                    "noise_variance": 0.0,
+                                    "duplicate_tol": args.cv_duplicate_tol, #duplicates and training points exclusion radius
+                                    "variance_rtol": args.cv_variance_rtol, #min variance for selecting batch candidates with CV 
+                                    "exclude_training": args.cv_exclude_training,
+                                    "require_full": False}  # error out if batch_size cannot be honored #fixme remove this
 
   options['executor'] = executor
   options['obj_evaluator'] = MPIEvaluator(function_mode=True, executor=executor, task_name="BO_OBJ", profiling=False)
@@ -536,6 +536,11 @@ if __name__ == "__main__":
 
   bo = BOAlgorithm(problem, gp_model, x_train, y_train, options=options)
   driver_init_wall_s = time.perf_counter() - t_driver_init
+
+  if args.ms_cv and bo.batch_type != "MS-CV":
+    raise RuntimeError("MS-CV was requested but not activated")
+  if BnB and bo.batch_type != "BnB-CV":
+    raise RuntimeError("BnB-CV was requested but not activated")  
   
   if args.mpimode:
     n_obj_workers = comm.Get_size() - 1
