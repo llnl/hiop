@@ -255,6 +255,11 @@ if __name__ == "__main__":
   parser.add_argument("--n_start", type=int, default=10, help="Number of multistart LCB starting points")
   parser.add_argument("--gp_kernel", type=str, default="se", help="GP kernel: se, matern12, matern32, or matern52")
   parser.add_argument("--nretraingp", type=int, default=1, help="number of BO iterations after which the GP is fully retrained")
+  parser.add_argument("--ms_cv", action=argparse.BooleanOptionalAction, default=False, help="Use CV batching of converged multistart LCB points")
+  parser.add_argument("--cv_delta", type=float, default=0.25, help="Absolute LCB tolerance for CV candidate selection")
+  parser.add_argument("--cv_duplicate_tol", type=float, default=1.e-2, help="CV duplicate tolerance in normalized coordinates")
+  parser.add_argument("--cv_variance_rtol", type=float, default=1.e-2, help="Relative conditional variance stopping tolerance")
+  parser.add_argument("--cv_exclude_training", action=argparse.BooleanOptionalAction, default=False, help="Exclude previously evaluated CV candidates, " "except the acquisition incumbent")  
   parser.add_argument("--bo_batch_size", type=int, default=1, help="Number of batches used by the batched BO algorithm")
   parser.add_argument("--bo_bnb_batch_max_add", type=int, default=1, help="Number of batches added to the GP by the batched BO algorithm")
   parser.add_argument("--seed", type=int, default=42, help="random seed")
@@ -277,6 +282,10 @@ if __name__ == "__main__":
   parser.add_argument("--tilted_delta", type=float, default=0.01)
   parser.add_argument("--tilted_eta", type=float, default=None)
   args = parser.parse_args()
+  if args.ms_cv and args.bnb:
+    parser.error("--ms_cv requires --no-bnb")
+  if args.ms_cv and args.bnb_compare:
+    parser.error("--ms_cv requires --no-bnb_compare")
   if args.bnb_compare_file is not None and (not args.bnb_compare or args.bnb):
     parser.error("--bnb_compare_file requires --bnb_compare --no-bnb")
   executor = None
@@ -474,13 +483,15 @@ if __name__ == "__main__":
   }
   if BnB:
     options['opt_solver'] = 'BnB'
-    options['solver_options'] = bnb_solver_options 
-    options['bnb_batch_method'] = "conditional_variance" #CV
-    options['bnb_batch_options'] = { "delta": 0.25, # absolute; None uses the final absolute BnB gap 
+    options['solver_options'] = bnb_solver_options
+    # Common CV batch settings for BnB and multistart
+    if BnB or args.ms_cv:
+      options['bnb_batch_method'] = "conditional_variance" #CV
+      options['bnb_batch_options'] = { args.cv_delta: 0.25, # absolute; None uses the final absolute BnB gap 
                                      "noise_variance": 0.0,
-                                     "duplicate_tol": 1.e-2, #duplicates and training points exclusion radius
-                                     "variance_rtol": 1.e-2, #min variance for selecting batch candidates with CV 
-                                     "exclude_training": False,
+                                     "duplicate_tol": args.cv_duplicate_tol, #duplicates and training points exclusion radius
+                                     "variance_rtol": args.cv_variance_rtol, #min variance for selecting batch candidates with CV 
+                                     "exclude_training": args.cv_exclude_training,
                                      "require_full": False}  # error out if batch_size cannot be honored #fixme remove this
 
   options['executor'] = executor
@@ -545,6 +556,8 @@ if __name__ == "__main__":
               "driver_init_gp_wall_s": driver_init_gp_wall_s,
               "driver_init_wall_s": driver_init_wall_s,
               "driver_init_overhead_s": (driver_init_wall_s - init_obj_wall_s)}
+  metadata.update({"ms_cv": bool(args.ms_cv), "cv_duplicate_tol": args.cv_duplicate_tol,
+                   "cv_variance_rtol": args.cv_variance_rtol, "cv_exclude_training": args.cv_exclude_training})  
   print("BO_TIMING_META " + json.dumps(metadata), flush=True)
 
   # BO optimization loop 
