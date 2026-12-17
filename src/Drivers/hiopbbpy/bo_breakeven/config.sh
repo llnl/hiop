@@ -2,8 +2,8 @@
 WORKERS=(16 32 64)
 KERNELS=(se matern12 matern32 matern52)  # e.g. (matern32) for only 30 jobs
 SEEDS=(42 43 44 45 46)
-PROBLEM=TiltedPeriodicTrend
-NX=6
+PROBLEM=Michalewicz
+NX=5
 NSAMPLES=20
 BOITER=30
 NRETRAINGP=1
@@ -26,8 +26,18 @@ BATCH_MAX_ADD=1
 WARMSTART=1
 WARMSTART_FACTOR=2
 BO_STOP_TOL=0
+
 MS_START_FACTOR=4
 MS_BATCH_SIZE=1
+# Multistart batching strategy: 0 = original multistart / Kriging believer. 1 = conditional-variance batching
+MS_CV=1
+
+# Common CV settings for both BnB-CV and MS-CV.
+CV_DELTA=0.25
+CV_DUPLICATE_TOL=1e-2
+CV_VARIANCE_RTOL=1e-2
+CV_EXCLUDE_TRAINING=0
+
 HIOP_EXTRA=()  # e.g. (--bbob_instance 1) or (--tilted_q 0.25)
 BNB_EXTRA=()
 MS_EXTRA=()
@@ -35,8 +45,8 @@ MS_EXTRA=()
 # Slurm options, same defaults as bo_scalability_comp.
 PARTITION=pbatch
 ACCOUNT=hiop
-WALLTIME=04:00:00
-MS_WALLTIME=01:00:00
+WALLTIME=05:00:00
+MS_WALLTIME=02:00:00
 # Override BnB walltime by worker count if needed.
 declare -A WALLTIME_BY_P=([16]=04:00:00 [32]=03:30:00 [64]=03:00:00)
 ARRAY_LIMIT=20  # per worker-count/algorithm array
