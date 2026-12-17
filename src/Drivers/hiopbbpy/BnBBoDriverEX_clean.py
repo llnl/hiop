@@ -4,12 +4,20 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from hiopbbpy.problems import Problem, BraninProblem
+from hiopbbpy.problems.TiltedPeriodicTrendProblem import TiltedPeriodicTrendProblem
+
+from hiopbbpy.problems.Gallagher101Problem import Gallagher101Problem
+from hiopbbpy.problems.LunacekBiRastriginProblem import LunacekBiRastriginProblem
+from hiopbbpy.problems.CompositeGriewankRosenbrockProblem import CompositeGriewankRosenbrockProblem
+
 from hiopbbpy.surrogate_modeling import smtKRG
 from hiopbbpy.opt import BnBAlgorithm, BOAlgorithm, LCBacquisition, EIacquisition
 from hiopbbpy.utils import MPIEvaluator
 import argparse
+import csv
+import json
 import random
-import time as time      
+import time as time
 from pathlib import Path
 
 class QuadraticShift(Problem):
@@ -244,8 +252,14 @@ if __name__ == "__main__":
   parser.add_argument("--bnbmaxtime", type=float, default=180., help="maximum time for bnb opt") 
   parser.add_argument("--bnb", action=argparse.BooleanOptionalAction, type=bool, default=True, help="BnB or multistart")
   parser.add_argument("--nsamples", type=int, default=6, help="number of initial samples")
+  parser.add_argument("--n_start", type=int, default=10, help="Number of multistart LCB starting points")
   parser.add_argument("--gp_kernel", type=str, default="se", help="GP kernel: se, matern12, matern32, or matern52")
   parser.add_argument("--nretraingp", type=int, default=1, help="number of BO iterations after which the GP is fully retrained")
+  parser.add_argument("--ms_cv", action=argparse.BooleanOptionalAction, default=False, help="Use CV batching of converged multistart LCB points")
+  parser.add_argument("--cv_delta", type=float, default=0.25, help="Absolute LCB tolerance for CV candidate selection")
+  parser.add_argument("--cv_duplicate_tol", type=float, default=1.e-2, help="CV duplicate tolerance in normalized coordinates")
+  parser.add_argument("--cv_variance_rtol", type=float, default=1.e-2, help="Relative conditional variance stopping tolerance")
+  parser.add_argument("--cv_exclude_training", action=argparse.BooleanOptionalAction, default=False, help="Exclude previously evaluated CV candidates, " "except the acquisition incumbent")  
   parser.add_argument("--bo_batch_size", type=int, default=1, help="Number of batches used by the batched BO algorithm")
   parser.add_argument("--bo_bnb_batch_max_add", type=int, default=1, help="Number of batches added to the GP by the batched BO algorithm")
   parser.add_argument("--seed", type=int, default=42, help="random seed")
@@ -258,8 +272,22 @@ if __name__ == "__main__":
   parser.add_argument("--bnb_warmstart", action=argparse.BooleanOptionalAction, type=bool, default=False, help="use a partition of BnB node from previous iteration to initialize BnB search.")
   parser.add_argument("--bnb_warmstart_nodes", type=int, default=1, help="max number of BnB nodes the warmstart partition should have")
   parser.add_argument("--diagnostics", action=argparse.BooleanOptionalAction, type=bool, default=False, help="build and print diagnostics")
+  parser.add_argument("--bnb_compare", action=argparse.BooleanOptionalAction, type=bool, default=False, help="compare BnB with multistart at each BO iteration")
+  parser.add_argument("--bnb_compare_file", type=Path, default=None, help="write one CSV row per LCB comparison (new file)")
+  parser.add_argument("--bo_timing_file", type=Path, default=None, help="Write BO iteration timing and convergence data to CSV")
+  parser.add_argument("--bbob_instance", type=int, default=1, help="BBOB benchmark instance number")
+  parser.add_argument("--tilted_q", type=float, default=0.25)
+  parser.add_argument("--tilted_theta", type=float, default=1.0)
+  parser.add_argument("--tilted_c", type=float, default=0.15)
+  parser.add_argument("--tilted_delta", type=float, default=0.01)
+  parser.add_argument("--tilted_eta", type=float, default=None)
   args = parser.parse_args()
-
+  if args.ms_cv and args.bnb:
+    parser.error("--ms_cv requires --no-bnb")
+  if args.ms_cv and args.bnb_compare:
+    parser.error("--ms_cv requires --no-bnb_compare")
+  if args.bnb_compare_file is not None and (not args.bnb_compare or args.bnb):
+    parser.error("--bnb_compare_file requires --bnb_compare --no-bnb")
   executor = None
   if args.mpimode:
     # for MPI mode the number of workers will be MPI_COMM_WORLD.Get_size()-1
@@ -325,13 +353,24 @@ if __name__ == "__main__":
 
   acquisition_type = 'LCB' 
   BnB = args.bnb
-  assert problem_name in ["QuadraticShift", "Periodic", "Michalewicz", "Branin", "Hartmann", "HartmannLike", "Shekel", "SparseActive"], "unrecognized problem name"
+  assert problem_name in ["QuadraticShift", "Periodic", "Michalewicz", "Branin", "Hartmann", "HartmannLike",
+                          "Shekel", "SparseActive", "TiltedPeriodicTrend", "Gallagher101", "LunacekBiRastrigin",
+                          "CompositeGriewankRosenbrock"], "unrecognized problem name"
   
   if problem_name == "QuadraticShift":
     c = 0.5 * np.ones(nx) #np.linspace(0.25, 0.75, num=nx)
     problem = QuadraticShift(ndim=nx, c=c)
   elif problem_name == "Periodic":
     problem = PeriodicObjective(ndim=nx)
+  elif problem_name == "TiltedPeriodicTrend":
+    problem = TiltedPeriodicTrendProblem(ndim=nx, q=args.tilted_q, theta=args.tilted_theta,
+                                         c=args.tilted_c, delta=args.tilted_delta, eta=args.tilted_eta)
+  elif problem_name == "Gallagher101":
+    problem = Gallagher101Problem(ndim=nx, instance=args.bbob_instance)
+  elif problem_name == "LunacekBiRastrigin":
+    problem = LunacekBiRastriginProblem(ndim=nx, instance=args.bbob_instance)
+  elif problem_name == "CompositeGriewankRosenbrock":
+    problem = CompositeGriewankRosenbrockProblem(ndim=nx, instance=args.bbob_instance)
   elif problem_name == "Michalewicz":
     problem = MichalewiczObjective(ndim=nx)
   elif problem_name == "Branin":
@@ -350,10 +389,19 @@ if __name__ == "__main__":
     nx = problem.ndim
   problem.set_constraints([])  
 
+  # initial samples
   problem.set_seed(randseed)
+  t_driver_init = time.perf_counter()
+
+  t_sample = time.perf_counter()
   x_train = problem.sample(n_samples)
+  init_sample_wall_s = time.perf_counter() - t_sample
+
+  t_obj = time.perf_counter()
   y_train = problem.evaluate(x_train)
-  
+  init_obj_wall_s = time.perf_counter() - t_obj
+
+  # GP parameters
   theta = 1.  # hyperparameter for GP kernel
   fix_theta = False
   theta_bounds = [0.05, 5]
@@ -379,7 +427,9 @@ if __name__ == "__main__":
   nugget = 1e-12
 
   gp_model = smtKRG(theta, problem.xlimits, nx, corr=corr, pow_exp_power=pow_exp_power, eval_noise=eval_noise, fix_theta=fix_theta, theta_bounds=theta_bounds, hyper_opt=hyper_opt, nugget=nugget)
+  t_gp = time.perf_counter()
   gp_model.train(x_train, y_train)
+  driver_init_gp_wall_s = time.perf_counter() - t_gp
 
   beta = 3
   if acquisition_type == 'LCB':
@@ -428,29 +478,119 @@ if __name__ == "__main__":
     'opt_solver' : 'SLSQP',
     'bnb_warmstart' : args.bnb_warmstart,
     'nretraingp' : args.nretraingp,
+    'n_start': args.n_start,
     'bnb_affordable_lcb_transfer': False,
   }
   if BnB:
     options['opt_solver'] = 'BnB'
-    options['solver_options'] = bnb_solver_options 
-    options['bnb_batch_method'] = "conditional_variance" #CV
-    options['bnb_batch_options'] = { "delta": 0.25, # absolute; None uses the final absolute BnB gap 
-                                     "noise_variance": 0.0,
-                                     "duplicate_tol": 1.e-2, #duplicates and training points exclusion radius
-                                     "variance_rtol": 1.e-2, #min variance for selecting batch candidates with CV 
-                                     "exclude_training": False,
-                                     "require_full": False}  # error out if batch_size cannot be honored #fixme remove this
-    
+    options['solver_options'] = bnb_solver_options
+  # Common CV batch settings for BnB and multistart
+  if BnB or args.ms_cv:
+    options['bnb_batch_method'] = "conditional_variance"    #CV
+    options['bnb_batch_options'] = {"delta": args.cv_delta, # absolute; None uses the final absolute BnB gap 
+                                    "noise_variance": 0.0,
+                                    "duplicate_tol": args.cv_duplicate_tol, #duplicates and training points exclusion radius
+                                    "variance_rtol": args.cv_variance_rtol, #min variance for selecting batch candidates with CV 
+                                    "exclude_training": args.cv_exclude_training,
+                                    "require_full": False}  # error out if batch_size cannot be honored #fixme remove this
+
   options['executor'] = executor
   options['obj_evaluator'] = MPIEvaluator(function_mode=True, executor=executor, task_name="BO_OBJ", profiling=False)
-  options['opt_evaluator'] = MPIEvaluator(function_mode=True, executor=executor, task_name="BO_OPT", profiling=False)
+  options['opt_evaluator'] = MPIEvaluator(function_mode=False, executor=executor, task_name="BO_OPT", profiling=False)
   
-    
+  if args.bnb_compare:
+    options['batch_size'] = 1
+    options['compare_bnb'] = True
+    options['bnb_compare_options'] = bnb_solver_options.copy()
+    options['bnb_compare_options']['bnb_warmstart'] = False
+  if args.bnb_compare_file is not None:
+    path = args.bnb_compare_file
+    compare_metadata = dict(problem=problem_name, nx=nx, nsamples=n_samples,
+                            maxboiter=boiter, kernel=gp_kernel, seed=randseed,
+                            nretraingp=args.nretraingp, n_start=options.get("n_start", 10),
+                            beta=beta, optmode=args.optmode, bnbtol=bnbtol,
+                            relbnbtol=relbnbtol, bnbmaxiter=bnbmaxiter,
+                            bnbmaxtime=bnbmaxtime, num_workers=args.num_workers)
+    fields = list(compare_metadata) + ["iteration", "ntrain", "x_ms", "x_bnb",
+        "lcb_ms", "lcb_bnb", "lcb_lb", "bnb_lub", "ms_bnb_gap",
+        "ms_global_gap_ub", "bnb_gap", "bnb_certified", "bnb_has_incumbent",
+        "ms_feasible", "bnb_feasible", "bnb_stop_reason", "bnb_num_branches",
+        "ms_time", "ms_n_success", "bnb_time", "bnb_walltime", "error"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Exclusive creation prevents accidental overwrite of another run.
+    with path.open("x", newline="", encoding="utf-8") as f:
+      csv.DictWriter(f, fieldnames=fields).writeheader()
+
+    def write_comparison(info):
+      row = {**compare_metadata, **info}
+      for key in ("x_ms", "x_bnb"):
+        if key in row:
+          row[key] = json.dumps(np.asarray(row[key]).tolist())
+      # Closing after each row flushes the completed comparison to disk.
+      with path.open("a", newline="", encoding="utf-8") as f:
+        csv.DictWriter(f, fieldnames=fields).writerow(row)
+
+    options["bnb_compare_callback"] = write_comparison
+
   start_time = time.perf_counter()
+
   bo = BOAlgorithm(problem, gp_model, x_train, y_train, options=options)
+  driver_init_wall_s = time.perf_counter() - t_driver_init
+
+  if args.ms_cv and bo.batch_type != "MS-CV":
+    raise RuntimeError("MS-CV was requested but not activated")
+  if BnB and bo.batch_type != "BnB-CV":
+    raise RuntimeError("BnB-CV was requested but not activated")  
+  
+  if args.mpimode:
+    n_obj_workers = comm.Get_size() - 1
+  else:
+    n_obj_workers = options["obj_evaluator"].num_workers()
+
+  metadata = {"problem": problem_name, "nx": nx, "seed": randseed, "kernel": gp_kernel,
+              "algorithm": "bnb" if BnB else "multistart",
+              "batch_type": bo.batch_type, "batch_size": bo.batch_size, "n_start": bo.n_start,
+              "nsamples": n_samples, "bo_maxiter": boiter, "nretraingp": args.nretraingp,
+              "n_obj_workers": int(n_obj_workers), "bnbtol": bnbtol, "relbnbtol": relbnbtol,
+              "bnbmaxiter": bnbmaxiter, "bnbmaxtime": bnbmaxtime, "optmode": args.optmode,
+              "bnb_warmstart": args.bnb_warmstart, "bnb_warmstart_nodes": args.bnb_warmstart_nodes,
+              "bnb_batch_max_add": bo_bnb_batch_max_add, "bnb_compare": args.bnb_compare,
+              # Initialization timings outside BOAlgorithm.optimize()
+              "init_sample_wall_s": init_sample_wall_s,
+              "init_obj_wall_s": init_obj_wall_s,
+              "driver_init_gp_wall_s": driver_init_gp_wall_s,
+              "driver_init_wall_s": driver_init_wall_s,
+              "driver_init_overhead_s": (driver_init_wall_s - init_obj_wall_s)}
+  metadata.update({"ms_cv": bool(args.ms_cv), "cv_duplicate_tol": args.cv_duplicate_tol,
+                   "cv_variance_rtol": args.cv_variance_rtol, "cv_exclude_training": args.cv_exclude_training})  
+  print("BO_TIMING_META " + json.dumps(metadata), flush=True)
+
+  # BO optimization loop 
   bo.optimize()
   end_time = time.perf_counter()
   print(f"Elapsed time: {end_time - start_time} seconds")
+
+  
+  # save timing info to file
+  if args.bo_timing_file is not None:
+    path = args.bo_timing_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    if bo.timing_history:
+      init_metadata = {"bo_init_wall_s": bo.timing_init["init_wall_s"],
+                       "bo_init_gp_wall_s": bo.timing_init["init_gp_wall_s"],
+                       "f_initial": bo.timing_init["f_best"]}
+
+      rows = [{**metadata, **init_metadata, **row} for row in bo.timing_history]
+
+      with path.open("x", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+      print(f"BO timing data written to {path}")
+
+  # other saving
   x_bo = bo.getOptimizationHistory()[0]
   x_train_superset = np.concatenate((x_train, x_bo), axis=0)
 

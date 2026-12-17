@@ -29,10 +29,14 @@ class _BatchKrigingCovariance:
   Covariances are divided by sigma2 internally. The GP is not refitted.
   """
 
-  def __init__(self, bnb, X):
-    sm = bnb.gpsurrogate.surrogatesmt
+  def __init__(self, gpsurrogate, X):
+    sm = gpsurrogate.surrogatesmt
+
+    X = np.atleast_2d(np.asarray(X, dtype=float))
+
     if sm.options["poly"] != "constant":
       raise NotImplementedError("Batch covariance requires poly='constant'")
+
     if not getattr(sm, "is_continuous", True):
       raise NotImplementedError("Continuous inputs are required")
     if "is_ri" in sm.options and sm.options["is_ri"]:
@@ -42,29 +46,60 @@ class _BatchKrigingCovariance:
     scale = np.asarray(par["sigma2"], dtype=float).reshape(-1)
     if (scale.size != 1 or not np.isfinite(scale[0]) or scale[0] <= 0.0):
       raise ValueError("A positive scalar SMT process variance is required")
-
     self.sigma2 = float(scale[0])
-    self.kind = bnb.kernel_spec
-    self.power = getattr(bnb, "p", 1.0)
-    self.theta = np.broadcast_to(np.asarray(bnb.theta, dtype=float).reshape(-1), (X.shape[1],))
-    self.Z = (X - bnb.X_offset) / bnb.X_scale
+
+    # Kernel description directly from the fitted SMT GP.
+    corr = str(sm.options["corr"]).lower()
+    self.power = 1.0
+    if corr == "pow_exp":
+      self.kind = "pow_exp"
+      self.power = (float(sm.options["pow_exp_power"]) if "pow_exp_power" in sm.options else 2.0)
+    elif corr == "squar_exp":
+      self.kind = "pow_exp"
+      self.power = 2.0
+    elif corr in ("abs_exp", "matern12"):
+      self.kind = "pow_exp"
+      self.power = 1.0
+    elif corr in ("matern32", "matern52"):
+      self.kind = corr
+    else:
+      raise NotImplementedError(f"Unsupported kernel for CV batching: {corr}")
+
+    theta = getattr(sm, "optimal_theta", None)
+
+    if theta is None:
+      theta = sm.corr.theta
+
+    self.theta = np.broadcast_to(np.asarray(theta, dtype=float).reshape(-1), (X.shape[1],))
+
+    # SMT-standardized coordinates.
+    offset = np.asarray(sm.X_offset, dtype=float)
+    scale_x = np.asarray(sm.X_scale, dtype=float)
+    self.Z = (X - offset) / scale_x
+    Xtrain = np.asarray(gpsurrogate.training_x, dtype=float)
+    Xc = (Xtrain - offset) / scale_x
 
     # W[:, i] = C^{-1} k(Xtrain, X[i]).
-    self.W = linalg.solve_triangular(par["C"], self.kernel(bnb.Xc, self.Z), lower=True)
+    self.W = linalg.solve_triangular(par["C"], self.kernel(Xc, self.Z), lower=True)
 
-    # Constant-trend correction, matching SMT's variance formula.
+    # Constant-trend correction.
     self.H = linalg.solve_triangular(par["G"].T, par["Ft"].T @ self.W - np.ones((1, len(X))), lower=True)
 
     self.diag = 1.0 - np.sum(self.W**2, axis=0) + np.sum(self.H**2, axis=0)
+
     self.roundoff = 1.e-9 * max(1.0, float(np.max(np.abs(self.diag))))
+
     if (not np.all(np.isfinite(self.diag)) or np.min(self.diag) < -self.roundoff):
       raise FloatingPointError("Invalid posterior covariance diagonal")
+
     self.diag = np.maximum(self.diag, 0.0)
 
-    # Detect kernel, scaling, or SMT API mismatches.
+    # Verify consistency with SMT predictive variances.
     ii = np.unique(np.linspace(0, len(X) - 1, min(16, len(X)), dtype=int))
-    reference = np.asarray(bnb.gpsurrogate.variance(X[ii])).reshape(-1)
-    if not np.allclose(self.sigma2 * self.diag[ii], reference, rtol=1.e-6, atol=1.e-10 * self.sigma2,):
+
+    reference = np.asarray(gpsurrogate.variance(X[ii])).reshape(-1)
+
+    if not np.allclose(self.sigma2 * self.diag[ii], reference, rtol=1.e-6, atol=1.e-10 * self.sigma2):
       raise RuntimeError("Batch covariance does not match SMT variances")
 
   def kernel(self, A, B):
@@ -133,7 +168,148 @@ def _greedy_condvar(cov, q, noise_variance=0.0, variance_rtol=1.e-10):
       
       
   return np.asarray(selected, dtype=int), np.asarray(selected_var)
-  
+
+def select_cv_batch(acqf, X, q, *, lower_bound=None, incumbent_first=False, delta=None,
+                      noise_variance=0.0, duplicate_tol=1.e-8, variance_rtol=1.e-10,
+                      exclude_training=True, is_feasible=None, exclude_points=None,
+                      require_full=False):
+  """Select an LCB-CV batch from a finite candidate set.
+
+  For BnB, incumbent_first=True preserves the BnB incumbent.
+  For multistart, the best feasible candidate is determined
+  by reevaluating the LCB over the candidate set.
+
+  lower_bound is optional. Without it, no global acquisition
+  suboptimality certificate is reported.
+  """
+
+  if not isinstance(acqf, LCBacquisition):
+    raise TypeError("Conditional-variance batching requires LCB")
+  if (isinstance(q, bool) or not isinstance(q, (int, np.integer)) or q < 1):
+    raise ValueError("q must be a positive integer")
+  if any(not np.isfinite(v) or v < 0.0 for v in (noise_variance, duplicate_tol, variance_rtol)):
+    raise ValueError("Noise and tolerances must be nonnegative")
+
+  gpsurrogate = acqf.gpsurrogate
+  X = np.atleast_2d(np.asarray(X, dtype=float))
+  raw_candidate_count = len(X)
+  bounds = np.asarray(gpsurrogate.xlimits, dtype=float)
+  lo, hi = bounds[:, 0], bounds[:, 1]
+
+  if len(X) == 0 or X.shape[1] != len(lo):
+    raise ValueError("Invalid candidate array")
+
+  # Remove exact duplicates, preserving input order.
+  _, ii = np.unique(X, axis=0, return_index=True)
+  X = X[np.sort(ii)]
+
+  # Remove invalid or out-of-bounds candidates.
+  valid = np.all(np.isfinite(X) & (X >= lo) & (X <= hi), axis=1)
+
+  if incumbent_first and not valid[0]:
+    raise RuntimeError("Invalid BnB incumbent")
+
+  X = X[valid]
+
+  if len(X) == 0:
+    raise RuntimeError("No valid CV candidates")
+
+  # Reevaluate the LCB using the current GP.
+  # Chunk predictions to limit temporary storage.
+  values = np.concatenate([np.asarray(acqf.evaluate(X[k:k+512]), dtype=float).reshape(-1)
+                           for k in range(0, len(X), 512)])
+  eligible = np.isfinite(values)
+  if is_feasible is not None:
+    feasible = np.asarray(is_feasible(X), dtype=bool).reshape(-1)
+    if feasible.size != len(X):
+      raise ValueError("is_feasible must return one Boolean per point")
+    eligible &= feasible
+
+  if not np.any(eligible):
+    raise RuntimeError("No feasible finite CV candidates")
+
+  # Identify the acquisition incumbent.
+  if incumbent_first:
+    incumbent = 0
+    if not eligible[incumbent]:
+      raise RuntimeError("Invalid or infeasible BnB incumbent")
+  else:
+    incumbent = int(np.argmin(np.where(eligible, values, np.inf)))
+
+  U = float(values[incumbent])
+  L = (np.nan if lower_bound is None else float(lower_bound))
+
+  if delta is None:
+    if not np.isfinite(L) or L > U:
+      raise ValueError("Set delta explicitly; no consistent finite BnB gap")
+    delta = U - L
+
+  delta = float(delta)
+
+  if not np.isfinite(delta) or delta < 0.0:
+    raise ValueError("delta must be finite and nonnegative")
+
+  # Section 4.1: near-optimal LCB candidate pool.
+  keep = eligible & (values <= U + delta)
+  near_optimal_count = int(np.count_nonzero(keep))
+  # Domain-normalized coordinates for duplicate checks.
+  width = np.where(hi > lo, hi - lo, 1.0)
+  Xunit = (X - lo) / width
+
+  # Optionally exclude previously evaluated points.
+  if exclude_training:
+    old = np.asarray(gpsurrogate.training_x, dtype=float)
+    if exclude_points is not None:
+      extra = np.atleast_2d(np.asarray(exclude_points, dtype=float))
+      if extra.shape[1] != X.shape[1]:
+        raise ValueError("exclude_points has incompatible dimension")
+      old = np.vstack([old, extra])
+    distance, _ = cKDTree((old - lo) / width).query(Xunit, p=np.inf)
+
+    keep &= distance > duplicate_tol
+
+    # Preserve the incumbent, as in existing BnB-CV.
+    keep[incumbent] = True
+
+  # Prefer the incumbent, then order by increasing LCB.
+  order = np.flatnonzero(keep)
+  order = order[np.argsort(values[order], kind="stable")]
+  order = np.r_[incumbent, order[order != incumbent]]
+
+  # Remove near-duplicates, retaining the candidate
+  # with the better LCB (or the incumbent).
+  tree = cKDTree(Xunit[order])
+
+  blocked = np.zeros(len(order), dtype=bool)
+  unique = []
+
+  for i in range(len(order)):
+    if not blocked[i]:
+      unique.append(int(order[i]))
+      neighbors = tree.query_ball_point(Xunit[order[i]], duplicate_tol, p=np.inf)
+      blocked[neighbors] = True
+
+  pool = np.asarray(unique, dtype=int)
+
+  # Greedy conditional posterior variance selection.
+  cov = _BatchKrigingCovariance(gpsurrogate, X[pool])
+  selected, conditional_var = _greedy_condvar(cov, q, noise_variance, variance_rtol)
+  chosen = pool[selected]
+  if require_full and len(chosen) < q:
+    raise RuntimeError(f"Only {len(chosen)} nonredundant points "
+                       f"for requested q={q}; increase delta")
+
+  # No global suboptimality certificate for multistart.
+  bounds_valid = (np.isfinite(L) and L <= np.min(values[np.isfinite(values)]))
+  info = dict(raw_candidate_count=raw_candidate_count, candidate_count=len(X),
+              near_optimal_count=near_optimal_count, pool_size=len(pool),
+              requested=q, returned=len(chosen), delta=delta, incumbent_lcb=U,
+              lower_bound=L, incumbent_in_batch=bool(incumbent in chosen),
+              lcb=values[chosen].copy(), conditional_variance=conditional_var,
+              lcb_suboptimality_bound=(values[chosen] - L if bounds_valid else np.full(len(chosen), np.nan)))
+
+  return X[chosen].copy(), info
+
 def dist_to_corner(l, u, x):
   box = np.array([l, u])
   return np.linalg.norm(np.min(np.abs(box - x), axis=0))
@@ -1525,7 +1701,8 @@ class GPBoundComputationCommon:
             print("is not DCP")
             raise RuntimeError("LCB relaxation is not DCP")
 
-          acqf_L = prob.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, verbose=verbose, tol_gap_abs=opt_tol, tol_gap_rel=opt_rel_tol, max_iter=max_iters)
+          acqf_L = prob.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, verbose=verbose,
+                              tol_gap_abs=opt_tol, tol_gap_rel=opt_rel_tol, max_iter=max_iters, max_threads=1)
           #acqf_L = cp.Problem(cp.Minimize(self.obj2), cons).solve(solver=cp.SCS, verbose=verbose, eps_abs=opt_tol, max_iters=max_iters)
 
           if prob.status != cp.OPTIMAL:
@@ -1575,6 +1752,39 @@ class GPBoundComputationCommon:
       return acqf_L, diagnostics_output
     else:
       return sig_U, diagnostics_output
+
+  def _lcb_box_fallback(self, kL, kU):
+    """
+    Solver-free LCB lower bound for (constant-trend) KRG.
+    Valid for all supported kernel families, but loose, used as a fallback.
+    """
+    kL = np.asarray(kL, dtype=float).ravel()
+    kU = np.asarray(kU, dtype=float).ravel()
+    C = np.asarray(self.C, dtype=float)
+    ones = np.ones(kL.size)
+    # Reference kernel vector
+    k0 = 0.5 * (kL + kU)
+    # Ordinary Kriging weights at the reference vector
+    v = linalg.cho_solve((C, True), ones)
+    w = linalg.cho_solve((C, True), k0)
+    w += ((1.0 - np.sum(w)) / np.sum(v)) * v
+    # Enforce the constant-trend constraint numerically
+    w /= np.sum(w)
+    # Minimum of w^T k over the kernel interval
+    kw = np.where(w >= 0.0, kL, kU)
+    
+    Ct_w = C.T @ w
+    quad = float(Ct_w @ Ct_w)
+    cross = float(w @ kw)
+    # Small numerical safety margin
+    pad = 1.e-12 * (1.0 + abs(quad) + 2.0 * np.sum(np.abs(w * kw)))
+    
+    var_U = float(self.sigma2) * max(0.0, 1.0 + quad - 2.0 * cross + pad)
+    mu_L, _ = self.mu_bounds(kL, kU)
+    lb = float(mu_L) - float(self.acqf.beta) * np.sqrt(var_U)
+    if not np.isfinite(lb):
+      return -np.inf
+    return lb
 
   def kernel_loss_bounds(self, l, u):
     """Direct bounds on q_i(x)=-log(k_i(x)) over [l,u]."""
@@ -1743,38 +1953,49 @@ class GPBoundComputationCommon:
       assert self.p == 1.0 or self.p == 2.0, "not supporting p not equal to 1 or 2"
 
     self.expsec_weights = np.ones(np.asarray(self.gamma).size)
-      
-    failed_LB_opt = False
+
     if isinstance(self.acqf, LCBacquisition):
-      # opt_mode = 0 (previous baseline w ratio constraints)
-      # opt_mode = 1 (Convex relaxation w no ratio constraints on k and no affine constraints)
-      # opt_mode = 2 (Most recent relaxation w ratio constraints and affine constraints
-      opt_mode = self.opt_mode
-      
+      acqf_L = -np.inf
+
       if not skip_LB:
-        with warnings.catch_warnings():
-          warnings.simplefilter("ignore", category=UserWarning)
-          #
-          # Lower bound
-          #
-          acqf_L, d_str = self.LCB_LB(l, u, kL, kU, opt_mode=opt_mode)
-          diagnostics_str += f"{d_str}"
-        for i in range(self.opt_mode):
-          if not np.isfinite(acqf_L):
-            failed_LB_opt = True
-            print("Warning: was not able to determine lower-bound in previous mode ", opt_mode, "... switching", flush=True)
-            opt_mode -= 1
-            with warnings.catch_warnings():
-              warnings.simplefilter("ignore", category=UserWarning)
-              acqf_L, d_str = self.LCB_LB(l, u, kL, kU, opt_mode=opt_mode)
-              diagnostics_str += f"{d_str}"
-              print(f"finished in mode {opt_mode}!!!!!!!!!!!!!!!!!!")
+        if self.kernel_spec == "pow_exp":
+          if self.p == 2.0:
+            supported_modes = (6, 5, 4, 3, 2, 1, 0)
+          elif self.p == 1.0:
+            supported_modes = (6, 5, 2, 1, 0)
           else:
-            failed_LB_opt = False
-      else:
-        acqf_L = -np.inf 
-        failed_LB_opt = False
-    if not isinstance(self.acqf, LCBacquisition) or failed_LB_opt:
+            raise ValueError(f"Unsupported kernel power p={self.p}")
+        elif self.kernel_spec in ("matern32", "matern52"):
+          supported_modes = (6, 5)
+        else:
+          raise ValueError(f"Unsupported kernel {self.kernel_spec}")
+
+        if self.opt_mode not in supported_modes:
+          raise ValueError(f"Unsupported opt_mode={self.opt_mode} " f"for kernel={self.kernel_spec}")
+
+        for opt_mode in supported_modes:
+          if opt_mode > self.opt_mode:
+            continue
+          with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=UserWarning)
+
+            acqf_L, d_str = self.LCB_LB(l, u, kL, kU, opt_mode=opt_mode)
+            diagnostics_str += d_str
+
+          if np.isfinite(acqf_L):
+            break
+
+          print(f"WARNING: LCB relaxation mode {opt_mode} failed", flush=True)
+
+        if not np.isfinite(acqf_L):
+          acqf_L = self._lcb_box_fallback(kL, kU)
+          self.expsec_weights = np.ones(np.asarray(self.gamma).size)
+
+          diagnostics_str += "Analytical LCB fallback\n"
+
+          print(f"WARNING: Using analytical LCB bound {acqf_L:.8e}", flush=True)
+    
+    if not isinstance(self.acqf, LCBacquisition):
       # mean bounds
       mu_L, mu_U = self.mu_bounds(kL, kU)
       sig_L = self.sig_LB(kL, kU, l=l, u=u)
@@ -2638,6 +2859,29 @@ class BnBAlgorithm(GPBoundComputationCommon, BnBAlgorithmBase):
         self._batch_candidates[tuple(x)] = x.copy()
 
   def select_batch_condvar(self, q, *, delta=None, noise_variance=0.0, duplicate_tol=1.e-8,
+                           variance_rtol=1.e-10, exclude_training=True, is_feasible=None,
+                           exclude_points=None, require_full=False):
+    """Select a CV batch from BnB-generated candidates."""
+    store = self.leaf_partition
+    if store.inflight:
+      raise RuntimeError("Finish/drain BnB before selecting the BO batch")
+    if store.incumbent_x is None:
+      raise RuntimeError("BnB has no feasible incumbent")
+
+    # Incumbent first.
+    points = [np.asarray(store.incumbent_x, dtype=float).reshape(-1)]
+    # Include candidates collected during the search.
+    points += list(getattr(self, "_batch_candidates", {}).values())
+    # Include all final leaves, including closed/pruned leaves.
+    points += [np.asarray(n.aq_U_x, dtype=float).reshape(-1) for n in store.leaves.values() if n.aq_U_x is not None and np.isfinite(n.aq_U)]
+
+    return select_cv_batch(self.acqf, np.vstack(points), q, lower_bound=float(store.global_lower_bound()),
+                           incumbent_first=True, delta=delta, noise_variance=noise_variance,
+                           duplicate_tol=duplicate_tol, variance_rtol=variance_rtol,
+                           exclude_training=exclude_training, is_feasible=is_feasible, exclude_points=exclude_points,
+                           require_full=require_full)
+  
+  def select_batch_condvar_old(self, q, *, delta=None, noise_variance=0.0, duplicate_tol=1.e-8,
                            variance_rtol=1.e-10, exclude_training=True, is_feasible=None,
                            exclude_points=None, require_full=False):
     """Return (X_batch, diagnostics) after a completed LCB BnB search.

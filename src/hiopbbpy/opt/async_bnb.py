@@ -1066,24 +1066,18 @@ def run_async_search(
   while True:
     made_progress = False
     incumbent_changed = False
+
     completed = evaluator.retrieve_results()
     for result in completed:
-      made_progress2, incumbent_changed2 = accept_completed_result(result, allow_retry=True)
+      made_progress2, incumbent_changed2 = accept_completed_result(result,
+                                                                   allow_retry=(algorithm.stop_reason != "worker_failure"))
       made_progress = made_progress2 or made_progress
       incumbent_changed = incumbent_changed2 or incumbent_changed
-      if algorithm.stop_reason == "worker_failure":
-        break
 
-    #if len(completed) > 0:
-    #  print(f"Evaluator retrieve_results: {len(completed)}  all results were processed.")
-      #print(f"BnB nodes/leaves in the partition: {store.counts()}")
-
-    #if incumbent_changed:
-    #  print(f"  Counts after : {store.counts()}")
-      
+    # Only terminate after consuming the entire retrieved batch.
     if algorithm.stop_reason == "worker_failure":
       break
-
+    
     #print(f"[0]Nodes in READY {len(store.ready_nodes())}  in INFLIGHT {len(store.inflight)}  leaves in partition {len(store.leaves)}")
 
     algorithm.LUB = store.incumbent_value
