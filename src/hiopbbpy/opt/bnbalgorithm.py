@@ -10,6 +10,7 @@ from .bnb_utils import *
 from .opt_utils import minimizer_wrapper, fit_common_se_point_from_ratios
 from .async_bnb import BnBNode, BranchResult, RestartResult, CloseReason, LeafState, initialize_async_search, run_async_search
 from itertools import count
+from collections import OrderedDict
 
 from scipy.spatial import cKDTree
 
@@ -1129,6 +1130,216 @@ def select_mode6_ratio_rows(pairs, deltaL, deltaU, zetaL, zetaU, importance,
 ### Wrapper for "convex_relaxation" code
 #################################################################################
 
+class _Mode56SEProblemCache:
+  """Reusable DPP conic relaxations for squared-exponential GP LCB modes 5/6.
+
+  The cache belongs to one GPBoundComputationCommon instance. It must not be
+  shared across simultaneous tasks; async_bnb already gives each brancher at
+  most one active task. The key records every box-dependent change in constraint
+  *structure*, while cp.Parameters carry its numerical coefficients.
+  """
+
+  def __init__(self, owner, max_templates=16):
+    self.owner = owner
+    self.max_templates = max_templates
+    self.templates = OrderedDict()
+    self.builds = 0
+    self.hits = 0
+    self.evictions = 0
+
+  def _box_data(self, l, u, opt_mode):
+    owner = self.owner
+    l = np.asarray(l, dtype=float).ravel()
+    u = np.asarray(u, dtype=float).ravel()
+    qL, qU = owner.kernel_loss_bounds(l, u)
+    width = qU - qL
+
+    shift = np.minimum(qL, 700.0)
+    kscale = np.exp(-shift)
+    offset = qL - shift
+    with np.errstate(under="ignore"):
+      zetaU_raw = np.exp(-offset)
+      zetaL_raw = np.exp(-(qU - shift))
+
+    zetaL = np.nextafter(zetaL_raw, 0.0)
+    zetaU = np.minimum(1.0, np.nextafter(
+        np.maximum(zetaU_raw, np.finfo(float).tiny), np.inf))
+    a = np.ones_like(width)
+    np.divide(-np.expm1(-width), width, out=a, where=width > 0.0)
+    slope = np.nextafter(zetaU_raw * a, 0.0)
+
+    normal = zetaU_raw >= np.finfo(float).tiny
+    active = np.flatnonzero(normal & (width > 0.0))
+    fixed = np.flatnonzero(normal & (width == 0.0))
+
+    # DPP disallows parameter * parameter.  Expand the original secant
+    # zeta <= zetaU - slope*(q - qL) into
+    # zeta <= intercept - slope*q, computing intercept in NumPy.
+    # Rounding the intercept upward weakens (never strengthens) this cut.
+    intercept = np.nextafter(zetaU + slope*qL, np.inf)
+
+    data = dict(box_l=l, box_u=u, qL=qL, width=width,
+                kscale=kscale, offset=offset, zetaL=zetaL,
+                zetaU=zetaU, zetaU_raw=zetaU_raw,
+                slope=slope, intercept=intercept,
+                box_sum=l+u, box_negprod=-(l*u))
+
+    src = dst = np.empty(0, dtype=np.int64)
+    ra = rb = np.empty(0, dtype=float)
+    if opt_mode == 6:
+      pairs = np.asarray(owner.nearest_neighbor_pairs, dtype=np.int64).reshape(-1, 2)
+      owner._mode6_ratio_stats = None
+      if len(pairs):
+        reference = l + 0.5*(u-l)
+        gradient = lcb_gradient_at_single_reference(owner, reference)[0]
+        magnitude = np.abs(np.asarray(gradient, float).ravel())
+        sensitivity = magnitude / max(float(magnitude.max()), np.finfo(float).eps)
+        with np.errstate(under="ignore"):
+          importance = (np.exp(-qL) * unit_expsec_gap(width)
+                        * (0.05 + 0.95*sensitivity))
+        deltaL, deltaU = mode6_scaled_logratio_bounds(owner, l, u, pairs, shift)
+        rows, owner._mode6_ratio_stats = select_mode6_ratio_rows(
+            pairs=pairs, deltaL=deltaL, deltaU=deltaU,
+            zetaL=zetaL, zetaU=zetaU, importance=importance,
+            max_pairs=int(len(qL)), log_tol=1.e-10, path_screen=True)
+        if rows:
+          src, dst, ra, rb = zip(*rows)
+          src = np.asarray(src, dtype=np.int64)
+          dst = np.asarray(dst, dtype=np.int64)
+          ra = np.asarray(ra, dtype=float)
+          rb = np.asarray(rb, dtype=float)
+      if src.size:
+        data["ratio_a"] = ra
+        data["ratio_b"] = rb
+
+    key = (opt_mode, tuple(active.tolist()), tuple(fixed.tolist()),
+           tuple(src.tolist()), tuple(dst.tolist()))
+    if not all(np.all(np.isfinite(value)) for value in data.values()):
+      raise FloatingPointError("Nonfinite coefficient in cached GP relaxation")
+    return key, data
+
+  def _build(self, key, data):
+    owner = self.owner
+    opt_mode, active_key, fixed_key, src_key, dst_key = key
+    active = np.asarray(active_key, dtype=int)
+    fixed = np.asarray(fixed_key, dtype=int)
+    src = np.asarray(src_key, dtype=int)
+    dst = np.asarray(dst_key, dtype=int)
+    ntrain, dimx = np.asarray(owner.x).shape
+    training_x = np.asarray(owner.x, dtype=float)
+    scale = np.broadcast_to(np.asarray(owner.X_scale, dtype=float).ravel(), (dimx,))
+    th = np.broadcast_to(np.asarray(owner.theta, dtype=float).ravel(), (dimx,))
+
+    p = {name: cp.Parameter(value.shape, name="cached_"+name)
+         for name, value in data.items()}
+    xvar = cp.Variable(dimx, name="xvar")
+    wvar = cp.Variable(dimx, name="shared_squared_w")
+    loss_parts = cp.Variable((ntrain, dimx), name="coordinate_loss")
+    zetavar = cp.Variable(ntrain, name="scaled_kernel")
+    qvar = cp.sum(loss_parts, axis=1)
+    loss_shift_var = qvar - p["qL"]
+
+    # Constraint order starts with cons2, as expected by
+    # branching_wrapper.save_expsec_weights (reads cons[0].dual_value).
+    cons = [owner.cons2 >= 0, owner.en1 @ owner.X >= 0]
+    cons += [xvar >= p["box_l"], xvar <= p["box_u"],
+             cp.norm(owner.X[:-1], 2) <= 1.0]
+    cons += [loss_shift_var >= 0.0, loss_shift_var <= p["width"],
+             zetavar >= p["zetaL"], zetavar <= p["zetaU"],
+             owner.C2 @ owner.X == cp.multiply(p["kscale"], zetavar)]
+
+    if active.size:
+      cons += [cp.ExpCone(-loss_shift_var[active] - p["offset"][active],
+                          np.ones(active.size), zetavar[active]),
+               zetavar[active] <= (p["intercept"][active]
+                                  - cp.multiply(p["slope"][active], qvar[active]))]
+    if fixed.size:
+      cons.append(zetavar[fixed] == p["zetaU_raw"][fixed])
+
+    cons += [cp.square(xvar) <= wvar,
+             wvar <= cp.multiply(p["box_sum"], xvar) + p["box_negprod"]]
+    for j in range(dimx):
+      centers = training_x[:, j]
+      cons.append(loss_parts[:, j] == (th[j]/scale[j]**2) *
+                  (wvar[j] - 2.0*cp.multiply(centers, xvar[j]) + centers**2))
+
+    if opt_mode == 6 and src.size:
+      cons.append(cp.multiply(p["ratio_a"], zetavar[dst]) <=
+                  cp.multiply(p["ratio_b"], zetavar[src]))
+
+    problem = cp.Problem(cp.Minimize(owner.obj2), cons)
+    if not problem.is_dcp() or not problem.is_dpp():
+      raise RuntimeError("Cached SE GP relaxation is not DCP/DPP compliant")
+    return dict(problem=problem, parameters=p, constraints=cons,
+                xvar=xvar, wvar=wvar, lamvar=-qvar)
+
+  def solve(self, l, u, opt_mode):
+    owner = self.owner
+    key, data = self._box_data(l, u, opt_mode)
+    if key in self.templates:
+      template = self.templates[key]
+      self.templates.move_to_end(key)
+      self.hits += 1
+    else:
+      template = self._build(key, data)
+      self.templates[key] = template
+      self.builds += 1
+      if len(self.templates) > self.max_templates:
+        self.templates.popitem(last=False)
+        self.evictions += 1
+
+    for name, value in data.items():
+      template["parameters"][name].value = value
+
+    prob = template["problem"]
+    opt_tol = 1.e-8
+    opt_rel_tol = 1.e-8
+    diagnostics_output = ""
+    acqf_L = -np.inf
+    for i in range(3):
+      max_iters = 300 if i == 0 else 1000
+      if i == 2:
+        opt_rel_tol = 1.e-4
+      try:
+        # Reuse compiled DPP mapping, but don't warm-start the solver:
+        # the legacy implementation created a fresh Problem for each box.
+        acqf_L = prob.solve(solver=cp.CLARABEL,
+                            canon_backend=cp.CPP_CANON_BACKEND,
+                            enforce_dpp=True, warm_start=False,
+                            verbose=False, tol_gap_abs=opt_tol,
+                            tol_gap_rel=opt_rel_tol, max_iter=max_iters)
+        if prob.status != cp.OPTIMAL:
+          if prob.status == cp.OPTIMAL_INACCURATE:
+            acqf_L -= 10*opt_tol  # retain legacy correction; not a rigorous certificate
+          else:
+            raise RuntimeError("LCB relaxation solver did not return an optimal solution")
+
+        if owner.diagnostics and opt_mode == 6:
+          xvar, wvar = template["xvar"], template["wvar"]
+          diagnostics_output = stats_lcb_relaxation_gap(
+              owner=owner, xvar=xvar, relaxation_value=acqf_L)
+          diagnostics_output += stats_common_se_point(
+              owner=owner, l=l, u=u, xvar=xvar, wvar=wvar,
+              lamvar=template["lamvar"])
+          ratio_stats = getattr(owner, "_mode6_ratio_stats", None)
+          if ratio_stats is not None:
+            diagnostics_output += f"Mode-6 ratio selection: {ratio_stats}\n"
+
+        owner.save_expsec_weights(template["constraints"], template["lamvar"],
+                                  -data["qL"]-data["width"], -data["qL"])
+      except Exception as exc:
+        print(f"WARNING: convex solver at attempt {i+1} returned error: {exc}", flush=True)
+        if i == 0:
+          opt_tol *= 1.e4
+        if i == 1:
+          opt_tol *= 1.e2
+        print("WARNING: Loosening convex opt tolerance to ", opt_tol, flush=True)
+        acqf_L = -np.inf
+      else:
+        break
+    return acqf_L, diagnostics_output
+
+
 class GPBoundComputationCommon:
   """Common GP bound computations used by the driver and worker classes.
  
@@ -1150,6 +1361,29 @@ class GPBoundComputationCommon:
     assert mode in [0, 1], "mode can only be in 0, 1"
     assert opt_mode in [0, 1, 2, 3, 4, 5, 6], "opt mode can only be 0, 1, 2, 3, 4, or 5"
     assert not (opt_mode in [0, 1, 2, 3, 4] and self.kernel_spec != "pow_exp"), "opt mode 0,1,2,3, and 4 limited to pow_exp kernel"
+    if (getattr(self, "reuse_cvxpy_relaxations", False)
+        and mode == 0 and opt_mode in (5, 6)
+        and self.kernel_spec == "pow_exp" and float(self.p) == 2.0):
+      try:
+        cache = getattr(self, "_mode56_se_cache", None)
+        if cache is None:
+          cache = _Mode56SEProblemCache(self)
+          self._mode56_se_cache = cache
+        cached_L, cached_diagnostics = cache.solve(l, u, opt_mode)
+        if np.isfinite(cached_L):
+          return cached_L, cached_diagnostics
+        # A failed parameterized solve must not silently downgrade the
+        # mathematical relaxation from mode 5 to mode 4. Recreate the
+        # original, uncached problem for this SAME box and SAME mode first.
+        print(f"WARNING: cached mode {opt_mode} returned no finite bound "
+              f"for box l={np.asarray(l)}, u={np.asarray(u)}; "
+              "retrying the uncached formulation in the same mode", flush=True)
+      except Exception as exc:
+        # This is an opt-in performance experiment. Preserve the original
+        # relaxation and numerical fallback path on cache/DPP failures.
+        print(f"WARNING: disabling cached CVXPY relaxations: {exc}", flush=True)
+        self.reuse_cvxpy_relaxations = False
+
     # opt_mode = 0 (previous baseline w ratio constraints)
     # opt_mode = 1 (Convex relaxation w no ratio constraints on k and no affine constraints)
     # opt_mode = 2 (Most recent relaxation w ratio constraints and affine constraints)
@@ -1952,6 +2186,8 @@ class BnBAlgorithmBase:
     self.diagnostics = False
     
   def sync_from_smt(self):
+    # Parameterized problems contain frozen GP coefficients; never reuse after retraining.
+    self._mode56_se_cache = None
     sm = self.gpsurrogate.surrogatesmt
     par = sm.optimal_par
 
@@ -2475,6 +2711,8 @@ class BnBAlgorithm(GPBoundComputationCommon, BnBAlgorithmBase):
     self.synchronous =  options.get('synchronous', self.synchronous)
     self.verbose_cvx_solver = options.get('verbose_cvx_solver', self.verbose_cvx_solver)
     self.opt_mode = options.get('opt_mode', self.opt_mode)
+    self.reuse_cvxpy_relaxations = bool(options.get('reuse_cvxpy_relaxations', False))
+    self._mode56_se_cache = None
     self.saveDataDir = options.get('save_data_dir', self.saveDataDir)
     self.saveData = options.get('save_data', self.saveData)
     self.min_diam = options.get('min_diameter', self.min_diam)
@@ -2792,7 +3030,8 @@ class BnBAlgorithm(GPBoundComputationCommon, BnBAlgorithmBase):
                                          acqf_UB_solver=self.acqf_UB_solver, random_seed=self.random_seed,
                                          opt_mode=self.opt_mode, nearest_neighbor_pairs=self.nearest_neighbor_pairs,
                                          diagnostics=self.diagnostics, restart_lower_bound=transfer_lower_bound,
-                                         pairs_dist=self.pairs_dist)
+                                         pairs_dist=self.pairs_dist,
+                                         reuse_cvxpy_relaxations=self.reuse_cvxpy_relaxations)
     ret =  initialize_async_search(self, l0=l0, u0=u0, queue=queue, partition=partition,
                                    transfer_lower_bound=transfer_lower_bound, restart_worker=restart_worker)
     self._remember_batch_candidates(self.leaf_partition.leaves.values())
@@ -3009,8 +3248,16 @@ class AffordableLCBTransfer:
 
 class branching_wrapper(GPBoundComputationCommon):
   _convex_relaxation_verbose = False
+
+  def __getstate__(self):
+    # Avoid serializing compiled CVXPY templates when a brancher is sent
+    # through a process-based evaluator. Cross-process reuse is not supported.
+    state = self.__dict__.copy()
+    state["_mode56_se_cache"] = None
+    return state
   def __init__(self, acqf, LUB=np.inf, epsilon_prune=1.e-14, acqf_UB_solver="SLSQP", random_seed=None,
-               opt_mode=3, nearest_neighbor_pairs=None, pairs_dist=None, diagnostics=False, restart_lower_bound=None):
+               opt_mode=3, nearest_neighbor_pairs=None, pairs_dist=None, diagnostics=False, restart_lower_bound=None,
+               reuse_cvxpy_relaxations=False):
     self.LUB = LUB # least upper bound
     self.epsilon_prune = epsilon_prune
     self.acqf = acqf
@@ -3044,10 +3291,14 @@ class branching_wrapper(GPBoundComputationCommon):
     self.cvxpy_problem = None
 
     self.opt_mode = opt_mode
+    self.reuse_cvxpy_relaxations = bool(reuse_cvxpy_relaxations)
+    self._mode56_se_cache = None
     self.diagnostics = diagnostics
     self.restart_lower_bound = restart_lower_bound
   
   def sync_from_smt(self):
+    # Parameterized problems contain frozen GP coefficients; never reuse after retraining.
+    self._mode56_se_cache = None
     sm = self.gpsurrogate.surrogatesmt
     par = sm.optimal_par
 
