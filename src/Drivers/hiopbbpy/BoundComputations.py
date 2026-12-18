@@ -74,9 +74,9 @@ if __name__ == "__main__":
   
   # ---- setup GP
   fix_theta = True
-  gp_model = smtKRG(theta0, problem.xlimits, nx, pow_exp_power=float(p), eval_noise=False, fix_theta=fix_theta)
+  hyper_opt = "NoOp"
+  gp_model = smtKRG(theta0, problem.xlimits, nx, pow_exp_power=float(p), hyper_opt=hyper_opt, eval_noise=False, fix_theta=fix_theta)
   gp_model.train(x_train, y_train)
-  print(x_train)
  
   # ---- acqf
   beta = 3.0  

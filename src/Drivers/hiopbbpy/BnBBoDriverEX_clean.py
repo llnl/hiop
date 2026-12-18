@@ -12,6 +12,436 @@ import random
 import time as time      
 from pathlib import Path
 
+
+
+
+
+
+
+def evaluate_gp_fit(problem, gp_model, n_test=10000, seed=12345,
+                    make_plots=True, output_dir="gp_diagnostics",
+                    batch_size=1000):
+  """
+  Evaluate GP prediction accuracy and uncertainty calibration
+  using independent, space-filling test points.
+
+  Parameters
+  ----------
+  problem : Problem
+    Black-box objective with evaluate(), ndim, and xlimits.
+
+  gp_model : smtKRG
+    Trained Gaussian process surrogate.
+
+  n_test : int
+    Number of independent test points.
+
+  seed : int
+    Random seed for test point generation.
+
+  make_plots : bool
+    Whether to generate diagnostic plots.
+
+  output_dir : str
+    Directory for diagnostic output.
+
+  batch_size : int
+    Number of points evaluated per batch.
+
+  Returns
+  -------
+  dict
+    Prediction arrays and diagnostic metrics.
+  """
+  from scipy.stats import qmc, norm
+
+  if n_test < 1 or batch_size < 1:
+    raise ValueError("n_test and batch_size must be positive")
+
+  output_dir = Path(output_dir)
+
+  # --------------------------------------------------
+  # Generate independent test points
+  # --------------------------------------------------
+
+  ndim = problem.ndim
+
+  sampler = qmc.LatinHypercube(d=ndim, seed=seed)
+  x_unit = sampler.random(n=n_test)
+
+  lower = np.asarray(problem.xlimits[:, 0], dtype=float)
+  upper = np.asarray(problem.xlimits[:, 1], dtype=float)
+
+  x_test = lower + (upper - lower) * x_unit
+
+  # --------------------------------------------------
+  # Evaluate objective and GP in batches
+  # --------------------------------------------------
+
+  y_true = np.empty(n_test)
+  mu = np.empty(n_test)
+  var = np.empty(n_test)
+
+  for start in range(0, n_test, batch_size):
+    stop = min(start + batch_size, n_test)
+    x_batch = x_test[start:stop]
+
+    y_true[start:stop] = (
+      problem.evaluate(x_batch).reshape(-1)
+    )
+
+    mu[start:stop] = (
+      gp_model.mean(x_batch).reshape(-1)
+    )
+
+    var[start:stop] = (
+      gp_model.variance(x_batch).reshape(-1)
+    )
+
+  if not np.all(np.isfinite(y_true)):
+    raise RuntimeError("Nonfinite objective values")
+
+  if not np.all(np.isfinite(mu)):
+    raise RuntimeError("Nonfinite GP mean predictions")
+
+  if not np.all(np.isfinite(var)):
+    raise RuntimeError("Nonfinite GP predictive variances")
+
+  # Allow small negative variances caused by roundoff.
+  var_tol = 1e-12 * max(1.0, np.max(np.abs(var)))
+
+  if np.any(var < -var_tol):
+    raise RuntimeError("Significantly negative GP predictive variance")
+
+  sigma = np.sqrt(np.maximum(var, 0.0))
+
+  # --------------------------------------------------
+  # Prediction accuracy
+  # --------------------------------------------------
+
+  error = y_true - mu
+  abs_error = np.abs(error)
+
+  rmse = np.sqrt(np.mean(error**2))
+  mae = np.mean(abs_error)
+  max_error = np.max(abs_error)
+
+  ss_res = np.sum(error**2)
+  ss_tot = np.sum((y_true - np.mean(y_true))**2)
+
+  r2 = (
+    1.0 - ss_res / ss_tot
+    if ss_tot > 0.0
+    else np.nan
+  )
+
+  # --------------------------------------------------
+  # Standardized prediction errors
+  # --------------------------------------------------
+
+  # Avoid division by zero in nearly interpolated regions.
+  sigma_floor = 1e-12 * max(
+    1.0,
+    float(np.std(y_true))
+  )
+
+  sigma_safe = np.maximum(sigma, sigma_floor)
+  z = error / sigma_safe
+  abs_z = np.abs(z)
+
+  mean_z = np.mean(z)
+  rms_z = np.sqrt(np.mean(z**2))
+  max_abs_z = np.max(abs_z)
+
+  frac_z_gt_2 = np.mean(abs_z > 2.0)
+  frac_z_gt_3 = np.mean(abs_z > 3.0)
+
+  # --------------------------------------------------
+  # Empirical coverage
+  # --------------------------------------------------
+
+  coverage_68 = np.mean(abs_error <= sigma)
+  coverage_95 = np.mean(abs_error <= 1.96 * sigma)
+  coverage_99 = np.mean(abs_error <= 2.576 * sigma)
+
+  # Full calibration curve.
+  nominal_coverage = np.linspace(0.05, 0.99, 50)
+
+  empirical_coverage = np.array([
+    np.mean(
+      abs_error <=
+      norm.ppf((1.0 + c) / 2.0) * sigma
+    )
+    for c in nominal_coverage
+  ])
+
+  calibration_error = np.mean(
+    np.abs(empirical_coverage - nominal_coverage)
+  )
+
+  # --------------------------------------------------
+  # Diagnostics in promising objective regions
+  # --------------------------------------------------
+
+  # Select the best 10% of test points by true objective.
+  # Appropriate for minimization problems.
+
+  threshold = np.quantile(y_true, 0.10)
+  promising = y_true <= threshold
+
+  promising_rmse = np.sqrt(
+    np.mean(error[promising]**2)
+  )
+
+  promising_coverage_95 = np.mean(
+    abs_error[promising] <=
+    1.96 * sigma[promising]
+  )
+
+  promising_mean_sigma = np.mean(
+    sigma[promising]
+  )
+
+  # --------------------------------------------------
+  # Print diagnostics
+  # --------------------------------------------------
+
+  print("\n" + "=" * 55)
+  print("GP FIT DIAGNOSTICS")
+  print("=" * 55)
+
+  print(f"Test points:                 {n_test}")
+  print(f"Input dimension:             {ndim}")
+
+  print("\nPrediction accuracy")
+  print("-" * 55)
+  print(f"RMSE:                        {rmse:.6e}")
+  print(f"MAE:                         {mae:.6e}")
+  print(f"Maximum absolute error:      {max_error:.6e}")
+  print(f"R-squared:                   {r2:.6f}")
+
+  print("\nPredictive uncertainty")
+  print("-" * 55)
+  print(f"Mean predicted std:          {np.mean(sigma):.6e}")
+  print(f"Median predicted std:        {np.median(sigma):.6e}")
+  print(f"Minimum predicted std:       {np.min(sigma):.6e}")
+  print(f"Maximum predicted std:       {np.max(sigma):.6e}")
+
+  print("\nEmpirical coverage")
+  print("-" * 55)
+  print(f"Coverage 68% (target 68%):    {coverage_68:.4f}")
+  print(f"Coverage 95% (target 95%):    {coverage_95:.4f}")
+  print(f"Coverage 99% (target 99%):    {coverage_99:.4f}")
+  print(f"Mean calibration error:      {calibration_error:.4f}")
+
+  print("\nStandardized residuals")
+  print("-" * 55)
+  print(f"Mean z:                      {mean_z:.6e}")
+  print(f"RMS z:                       {rms_z:.6e}")
+  print(f"Maximum |z|:                 {max_abs_z:.6e}")
+  print(f"Fraction |z| > 2:            {frac_z_gt_2:.4f}")
+  print(f"Fraction |z| > 3:            {frac_z_gt_3:.4f}")
+
+  print("\nPromising region (best 10%)")
+  print("-" * 55)
+  print(f"Objective threshold:         {threshold:.6e}")
+  print(f"Number of test points:       {np.sum(promising)}")
+  print(f"RMSE:                        {promising_rmse:.6e}")
+  print(f"Coverage 95%:                {promising_coverage_95:.4f}")
+  print(f"Mean predicted std:          {promising_mean_sigma:.6e}")
+
+  print("=" * 55 + "\n")
+
+  # --------------------------------------------------
+  # Save diagnostic data
+  # --------------------------------------------------
+
+  if make_plots:
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    data = np.column_stack((
+      x_test,
+      y_true,
+      mu,
+      sigma,
+      error,
+      z
+    ))
+
+    header = (
+      ",".join(f"x{i}" for i in range(ndim))
+      + ",y_true,mu,sigma,error,z"
+    )
+
+    np.savetxt(
+      output_dir / "gp_test_predictions.csv",
+      data,
+      delimiter=",",
+      header=header,
+      comments=""
+    )
+
+    # ----------------------------------------------
+    # Plot 1: Absolute error versus predicted std
+    # ----------------------------------------------
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+
+    ax.scatter(
+      sigma,
+      abs_error,
+      s=8,
+      alpha=0.35
+    )
+
+    upper_plot = max(
+      np.max(sigma),
+      np.max(abs_error)
+    )
+
+    reference = np.linspace(0.0, upper_plot, 200)
+
+    ax.plot(
+      reference,
+      reference,
+      "k--",
+      label=r"$|e|=\sigma$"
+    )
+
+    ax.plot(
+      reference,
+      1.96 * reference,
+      "r--",
+      label=r"$|e|=1.96\sigma$"
+    )
+
+    ax.set_xlabel("GP predicted standard deviation")
+    ax.set_ylabel("Absolute prediction error")
+    ax.set_title("GP prediction error vs uncertainty")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(
+      output_dir / "error_vs_uncertainty.png",
+      dpi=200
+    )
+    plt.close(fig)
+
+    # ----------------------------------------------
+    # Plot 2: Calibration curve
+    # ----------------------------------------------
+
+    fig, ax = plt.subplots(figsize=(6, 6))
+
+    ax.plot(
+      nominal_coverage,
+      empirical_coverage,
+      "o-",
+      label="GP empirical coverage"
+    )
+
+    ax.plot(
+      [0.0, 1.0],
+      [0.0, 1.0],
+      "k--",
+      label="Ideal calibration"
+    )
+
+    ax.set_xlabel("Nominal coverage")
+    ax.set_ylabel("Empirical coverage")
+    ax.set_title("GP uncertainty calibration")
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 1.0)
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(
+      output_dir / "calibration_curve.png",
+      dpi=200
+    )
+    plt.close(fig)
+
+    # ----------------------------------------------
+    # Plot 3: Standardized residual histogram
+    # ----------------------------------------------
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+
+    # Restrict display range so a few extreme
+    # residuals do not obscure the distribution.
+    z_plot = z[np.abs(z) <= 8.0]
+
+    ax.hist(
+      z_plot,
+      bins=50,
+      density=True,
+      alpha=0.6,
+      label="Standardized residuals"
+    )
+
+    z_ref = np.linspace(-8.0, 8.0, 400)
+
+    ax.plot(
+      z_ref,
+      norm.pdf(z_ref),
+      "k--",
+      label="Standard normal"
+    )
+
+    ax.set_xlabel(r"Standardized residual $z$")
+    ax.set_ylabel("Density")
+    ax.set_title("GP standardized prediction errors")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(
+      output_dir / "standardized_residuals.png",
+      dpi=200
+    )
+    plt.close(fig)
+
+  # --------------------------------------------------
+  # Return results
+  # --------------------------------------------------
+
+  return {
+    "x_test": x_test,
+    "y_true": y_true,
+    "mu": mu,
+    "sigma": sigma,
+    "error": error,
+    "z": z,
+    "rmse": rmse,
+    "mae": mae,
+    "max_error": max_error,
+    "r2": r2,
+    "coverage_68": coverage_68,
+    "coverage_95": coverage_95,
+    "coverage_99": coverage_99,
+    "calibration_error": calibration_error,
+    "frac_z_gt_2": frac_z_gt_2,
+    "frac_z_gt_3": frac_z_gt_3,
+    "promising_rmse": promising_rmse,
+    "promising_coverage_95": promising_coverage_95,
+    "nominal_coverage": nominal_coverage,
+    "empirical_coverage": empirical_coverage
+  }
+
+
+
+
+
+
+
+
+
+
+
+
+
 class QuadraticShift(Problem):
   """
   f(x) = ||x - c||^2
@@ -265,8 +695,8 @@ if __name__ == "__main__":
     # for MPI mode the number of workers will be MPI_COMM_WORLD.Get_size()-1
     #
     # Examples of srun commands with 64 MPI workers on node and on two nodes
-    # srun -N1 -n65 -u -m mpi4py.futures BnBBoDriverEX_clean.py --mpimode [remaining_options]
-    # srun -N2 -n65 -u -m mpi4py.futures BnBBoDriverEX_clean.py --mpimode [remaining_options]
+    # srun -N1 -n65 python -u -m mpi4py.futures BnBBoDriverEX_clean.py --mpimode [remaining_options]
+    # srun -N2 -n65 python -u -m mpi4py.futures BnBBoDriverEX_clean.py --mpimode [remaining_options]
     
     if args.num_workers>0:
       raise ValueError("option --num_workers should not be used or should be zero with --mpimode")
@@ -353,7 +783,8 @@ if __name__ == "__main__":
   problem.set_seed(randseed)
   x_train = problem.sample(n_samples)
   y_train = problem.evaluate(x_train)
-  
+
+
   theta = 1.  # hyperparameter for GP kernel
   fix_theta = False
   theta_bounds = [0.05, 5]
@@ -380,6 +811,33 @@ if __name__ == "__main__":
 
   gp_model = smtKRG(theta, problem.xlimits, nx, corr=corr, pow_exp_power=pow_exp_power, eval_noise=eval_noise, fix_theta=fix_theta, theta_bounds=theta_bounds, hyper_opt=hyper_opt, nugget=nugget)
   gp_model.train(x_train, y_train)
+  
+  #x_test = problem.sample(100)
+
+  #mu_before = gp_model.mean(x_test)
+  #var_before = gp_model.variance(x_test)
+  #variance_factors = [1.0]#, 2.0, 4.0]
+  #sm = gp_model.surrogatesmt
+  #init_sig2 = np.asarray(sm.optimal_par["sigma2"], dtype=float).copy()
+  #for variance_factor in variance_factors:
+  #  print("variance factor:", variance_factor)
+  #  sm.optimal_par["sigma2"] = variance_factor * init_sig2
+
+  #  print("Physical theta:", gp_model.get_physical_theta())
+  #  print("Physical beta:", gp_model.get_physical_beta())
+  #  print("Process variance:", sm.optimal_par["sigma2"])
+  #  print("Training output variance:", np.var(y_train))
+
+  #  mu_after = gp_model.mean(x_test)
+  #  var_after = gp_model.variance(x_test)
+
+  #  print("Mean unchanged:", np.allclose(mu_before, mu_after))
+  #  print("variance ratio:", np.mean(var_after / var_before))
+  #
+  #  throwaway = evaluate_gp_fit(problem, gp_model)
+  #sm.optimal_par["sigma2"] = init_sig2.copy()
+  #exit()
+
 
   beta = 3
   if acquisition_type == 'LCB':
@@ -443,106 +901,118 @@ if __name__ == "__main__":
     
   options['executor'] = executor
   options['obj_evaluator'] = MPIEvaluator(function_mode=True, executor=executor, task_name="BO_OBJ", profiling=False)
-  options['opt_evaluator'] = MPIEvaluator(function_mode=True, executor=executor, task_name="BO_OPT", profiling=False)
-  
+  if BnB:
+    options['opt_evaluator'] = MPIEvaluator(function_mode=True, executor=executor, task_name="BO_OPT", profiling=False)
+  else:
+    options['opt_evaluator'] = MPIEvaluator(function_mode=False, executor=executor, task_name="BO_OPT", profiling=False)
     
   start_time = time.perf_counter()
   bo = BOAlgorithm(problem, gp_model, x_train, y_train, options=options)
   bo.optimize()
   end_time = time.perf_counter()
   print(f"Elapsed time: {end_time - start_time} seconds")
-  x_bo = bo.getOptimizationHistory()[0]
-  x_train_superset = np.concatenate((x_train, x_bo), axis=0)
+  print(bo.best_y_nobj_eval_pairs)
 
-  optimal_thetas = []
-  
-  if nx == 1:
-    X = np.linspace(problem.xlimits[:,0], problem.xlimits[:,1], num=100)
-    Yobj = problem.evaluate(X) 
-  if not BnB:
-    save_data_dir = save_data_dir + 'multistart_'
+  best_y_pair_file_name = "data11172026/besty_vs_nobj_evals_"
+  if BnB:
+    best_y_pair_file_name += "bnb_maxboxes_" + str(bnbmaxiter)
+  else:
+    best_y_pair_file_name += "multistart"
+  best_y_pair_file_name += "_seed" + str(randseed) + ".dat"
+  np.savetxt(best_y_pair_file_name, bo.best_y_nobj_eval_pairs)
 
-  if save_data:
-    acqf_min_vals = []
-    for i in range(boiter):
-      x_train2 = x_train_superset[:(-boiter+i)*batch_size]
-      y_train2 = problem.evaluate(x_train2)
-      gp_model2 = smtKRG(theta, problem.xlimits, nx, pow_exp_power=pow_exp_power, eval_noise=eval_noise, fix_theta=fix_theta, theta_bounds=theta_bounds, hyper_opt=hyper_opt)
-      gp_model2.train(x_train2, y_train2)
-      optimal_thetas.append(gp_model2.surrogatesmt.optimal_theta)
-      if acquisition_type == "LCB":
-        acqf2 = LCBacquisition(gp_model2, beta=beta)
-      else:
-        acqf2 = EIacquisition(gp_model2)
-      for k in range(batch_size):
-        acqf_min_vals.append(acqf2.evaluate(np.atleast_2d(x_bo[i*batch_size + k]))[0][0])
-      if not make_plts:
-        continue
-      if nx == 1 and save_data:
-        Y_acqf2 = [acqf2.evaluate(x)[0] for x in X]
-        x_batch = np.array([x_bo[k] for k in range(i*batch_size, (i+1)*batch_size)])
-        y_batch = acqf2.evaluate(np.atleast_2d(x_batch))
-        plt.plot(X, Y_acqf2,'k--', label=r''+acquisition_type+'$(x)$')
-        plt.plot(x_batch, y_batch, r'r*', markersize=12, label=r'batch minimizer')
-        plt.xlabel("x")
-        plt.legend()
-        plt.title(r""+acquisition_type+"$(x)$ at BO iteration {0:d}".format(i))
-        plt.savefig(save_data_dir + "acqf_BOit"+str(i)+".png")
-        plt.close()
-        # plot the GP
-        muX = gp_model2.mean(X)
-        sigmaX = np.sqrt(gp_model2.variance(X))
-        plt.plot(X, Yobj, 'k', label=r'$f(x)$')
-        plt.plot(X, muX, 'r--', label=r'$\mu(x)$')
-        plt.fill_between(X.flatten(), (muX-sigmaX).flatten(), (muX + sigmaX).flatten(),
-                         label=r'$\tilde{f}$ confidence region', alpha=0.25)
-        plt.scatter(x_train2, y_train2, marker='o', s=30, c='magenta', label='training points')
-        plt.xlabel("x")
-        plt.legend()
-        plt.savefig(save_data_dir + "GP_BOit" + str(i) + ".png")
-        plt.close()
-        dmuX = gp_model2.mean_gradient(X)
-        #dvarianceX = gp_model2.variance_gradient(X)
-        plt.plot(X.flatten(), dmuX.flatten())
-        plt.scatter(x_train2, y_train2, marker='o', s=30, c='magenta', label='training points')
-        plt.xlabel("x")
-        plt.savefig(save_data_dir + "dmean" + str(i) + ".png")
-        plt.close()
-      elif nx == 2: 
-        l = problem.xlimits[:, 0].astype(float)
-        u = problem.xlimits[:, 1].astype(float)
-        X1D = [np.linspace(l[k], u[k],  100) for k in range(nx)]
-        Xx, Xy = np.meshgrid(X1D[0], X1D[1])
-        Z = np.array([[acqf2.evaluate(np.atleast_2d([Xx[k, j], Xy[k, j]])).flatten()[0] for j in range(Xx.shape[1])] for k in range(Xx.shape[0])])
-        plt.contourf(Xx, Xy, Z, levels=40, cmap='viridis')
-        # x, y points from BO batch
-        xpts_batch = np.array([x_bo[j][0] for j in range(i*batch_size, (i+1)*batch_size)])
-        ypts_batch = np.array([x_bo[j][1] for j in range(i*batch_size, (i+1)*batch_size)])
-        plt.plot(xpts_batch, ypts_batch, r'r*', markersize=12)
-        plt.xlabel(r'$x$')
-        plt.ylabel(r'$y$')
-        plt.colorbar(label=r'$\varphi(x,y)$, acquisition function')
-        plt.savefig(save_data_dir + "acqf_BOit"+str(i)+".png")
-        plt.close()
-    np.savetxt(save_data_dir + 'optimal_thetas.dat', optimal_thetas)
-    np.savetxt(save_data_dir + 'bnb_branches.dat', bo.bnb_num_branch_hist)
-    np.savetxt(save_data_dir + 'bohist_xpts.dat', x_bo)
-    np.savetxt(save_data_dir + 'init_xtrain.dat', x_train)
-    np.savetxt(save_data_dir + 'init_obj.dat', y_train)
-    np.savetxt(save_data_dir + 'bohist_obj.dat', problem.evaluate(x_bo))
-    np.savetxt(save_data_dir + 'acqf_min_vals.dat', acqf_min_vals)
-    if nx == 2 and make_plts:
-      l = problem.xlimits[:, 0].astype(float)
-      u = problem.xlimits[:, 1].astype(float)
-      X1D = [np.linspace(l[i], u[i], 100) for i in range(nx)]
-      Xx, Xy = np.meshgrid(X1D[0], X1D[1])
-      Z = np.array([[problem.evaluate(np.atleast_2d([Xx[i, j], Xy[i, j]])).flatten()[0] for j in range(Xx.shape[1])] for i in range(Xx.shape[0])])
-      plt.contourf(Xx, Xy, Z, levels=40, cmap='viridis')
-      plt.plot((x_bo.T)[0], (x_bo.T)[1], r'r*', markersize=12, label = "BO samples")
-      plt.plot(x_train[:,0], x_train[:,1], r'k*', markersize=12, label= "Initial samples")
-      plt.xlabel(r'$x$')
-      plt.ylabel(r'$y$')
-      plt.colorbar(label=r'$f(x,y)$, objective function')
-      plt.legend()
-      plt.savefig(save_data_dir + "obj.png")
-      plt.close()
+  #x_bo = bo.getOptimizationHistory()[0]
+  #x_train_superset = np.concatenate((x_train, x_bo), axis=0)
+
+  #optimal_thetas = []
+  #
+  #if nx == 1:
+  #  X = np.linspace(problem.xlimits[:,0], problem.xlimits[:,1], num=100)
+  #  Yobj = problem.evaluate(X) 
+  #if not BnB:
+  #  save_data_dir = save_data_dir + 'multistart_'
+
+  #if save_data:
+  #  acqf_min_vals = []
+  #  for i in range(boiter):
+  #    x_train2 = x_train_superset[:(-boiter+i)*batch_size]
+  #    y_train2 = problem.evaluate(x_train2)
+  #    gp_model2 = smtKRG(theta, problem.xlimits, nx, pow_exp_power=pow_exp_power, eval_noise=eval_noise, fix_theta=fix_theta, theta_bounds=theta_bounds, hyper_opt=hyper_opt)
+  #    gp_model2.train(x_train2, y_train2)
+  #    optimal_thetas.append(gp_model2.surrogatesmt.optimal_theta)
+  #    if acquisition_type == "LCB":
+  #      acqf2 = LCBacquisition(gp_model2, beta=beta)
+  #    else:
+  #      acqf2 = EIacquisition(gp_model2)
+  #    for k in range(batch_size):
+  #      acqf_min_vals.append(acqf2.evaluate(np.atleast_2d(x_bo[i*batch_size + k]))[0][0])
+  #    if not make_plts:
+  #      continue
+  #    if nx == 1 and save_data:
+  #      Y_acqf2 = [acqf2.evaluate(x)[0] for x in X]
+  #      x_batch = np.array([x_bo[k] for k in range(i*batch_size, (i+1)*batch_size)])
+  #      y_batch = acqf2.evaluate(np.atleast_2d(x_batch))
+  #      plt.plot(X, Y_acqf2,'k--', label=r''+acquisition_type+'$(x)$')
+  #      plt.plot(x_batch, y_batch, r'r*', markersize=12, label=r'batch minimizer')
+  #      plt.xlabel("x")
+  #      plt.legend()
+  #      plt.title(r""+acquisition_type+"$(x)$ at BO iteration {0:d}".format(i))
+  #      plt.savefig(save_data_dir + "acqf_BOit"+str(i)+".png")
+  #      plt.close()
+  #      # plot the GP
+  #      muX = gp_model2.mean(X)
+  #      sigmaX = np.sqrt(gp_model2.variance(X))
+  #      plt.plot(X, Yobj, 'k', label=r'$f(x)$')
+  #      plt.plot(X, muX, 'r--', label=r'$\mu(x)$')
+  #      plt.fill_between(X.flatten(), (muX-sigmaX).flatten(), (muX + sigmaX).flatten(),
+  #                       label=r'$\tilde{f}$ confidence region', alpha=0.25)
+  #      plt.scatter(x_train2, y_train2, marker='o', s=30, c='magenta', label='training points')
+  #      plt.xlabel("x")
+  #      plt.legend()
+  #      plt.savefig(save_data_dir + "GP_BOit" + str(i) + ".png")
+  #      plt.close()
+  #      dmuX = gp_model2.mean_gradient(X)
+  #      #dvarianceX = gp_model2.variance_gradient(X)
+  #      plt.plot(X.flatten(), dmuX.flatten())
+  #      plt.scatter(x_train2, y_train2, marker='o', s=30, c='magenta', label='training points')
+  #      plt.xlabel("x")
+  #      plt.savefig(save_data_dir + "dmean" + str(i) + ".png")
+  #      plt.close()
+  #    elif nx == 2: 
+  #      l = problem.xlimits[:, 0].astype(float)
+  #      u = problem.xlimits[:, 1].astype(float)
+  #      X1D = [np.linspace(l[k], u[k],  100) for k in range(nx)]
+  #      Xx, Xy = np.meshgrid(X1D[0], X1D[1])
+  #      Z = np.array([[acqf2.evaluate(np.atleast_2d([Xx[k, j], Xy[k, j]])).flatten()[0] for j in range(Xx.shape[1])] for k in range(Xx.shape[0])])
+  #      plt.contourf(Xx, Xy, Z, levels=40, cmap='viridis')
+  #      # x, y points from BO batch
+  #      xpts_batch = np.array([x_bo[j][0] for j in range(i*batch_size, (i+1)*batch_size)])
+  #      ypts_batch = np.array([x_bo[j][1] for j in range(i*batch_size, (i+1)*batch_size)])
+  #      plt.plot(xpts_batch, ypts_batch, r'r*', markersize=12)
+  #      plt.xlabel(r'$x$')
+  #      plt.ylabel(r'$y$')
+  #      plt.colorbar(label=r'$\varphi(x,y)$, acquisition function')
+  #      plt.savefig(save_data_dir + "acqf_BOit"+str(i)+".png")
+  #      plt.close()
+  #  np.savetxt(save_data_dir + 'optimal_thetas.dat', optimal_thetas)
+  #  np.savetxt(save_data_dir + 'bnb_branches.dat', bo.bnb_num_branch_hist)
+  #  np.savetxt(save_data_dir + 'bohist_xpts.dat', x_bo)
+  #  np.savetxt(save_data_dir + 'init_xtrain.dat', x_train)
+  #  np.savetxt(save_data_dir + 'init_obj.dat', y_train)
+  #  np.savetxt(save_data_dir + 'bohist_obj.dat', problem.evaluate(x_bo))
+  #  np.savetxt(save_data_dir + 'acqf_min_vals.dat', acqf_min_vals)
+  #  if nx == 2 and make_plts:
+  #    l = problem.xlimits[:, 0].astype(float)
+  #    u = problem.xlimits[:, 1].astype(float)
+  #    X1D = [np.linspace(l[i], u[i], 100) for i in range(nx)]
+  #    Xx, Xy = np.meshgrid(X1D[0], X1D[1])
+  #    Z = np.array([[problem.evaluate(np.atleast_2d([Xx[i, j], Xy[i, j]])).flatten()[0] for j in range(Xx.shape[1])] for i in range(Xx.shape[0])])
+  #    plt.contourf(Xx, Xy, Z, levels=40, cmap='viridis')
+  #    plt.plot((x_bo.T)[0], (x_bo.T)[1], r'r*', markersize=12, label = "BO samples")
+  #    plt.plot(x_train[:,0], x_train[:,1], r'k*', markersize=12, label= "Initial samples")
+  #    plt.xlabel(r'$x$')
+  #    plt.ylabel(r'$y$')
+  #    plt.colorbar(label=r'$f(x,y)$, objective function')
+  #    plt.legend()
+  #    plt.savefig(save_data_dir + "obj.png")
+  #    plt.close()
