@@ -1211,10 +1211,7 @@ def mode6_scaled_logproduct_bounds(owner, l, u, pairs, scale_shift):
 
   # Minimum of the sum of the positive losses.
   midpoint = np.clip(0.5 * X[i] + 0.5 * X[r], l, u)
-
-  sum_mid = gp_coordinate_loss(np.abs(midpoint - X[i]) / scale, theta, spec, p) +
-            gp_coordinate_loss(np.abs(midpoint - X[r]) / scale, theta, spec, p)
-  
+  sum_mid = gp_coordinate_loss(np.abs(midpoint - X[i]) / scale, theta, spec, p) + gp_coordinate_loss(np.abs(midpoint - X[r]) / scale, theta, spec, p)
 
   min_loss = sum_mid.sum(axis=1)
 
@@ -1777,6 +1774,15 @@ class GPBoundComputationCommon:
             # log(zeta_i) = lambda_i + scale_shift[i].
             scaled_lamvar = -loss_shift_var - loss_offset
 
+            #if use_simple:
+            #  print(f"HIOP_MODE6_PRODUCTS: add_product_constraints ", flush=True)
+
+            #if use_ratio_informed:
+            #  print(f"HIOP_MODE6_PRODUCTS: add_ratio_informed_product_constraints ", flush=True)
+              
+            #if use_mccormick:
+            #  print(f"HIOP_MODE6_PRODUCTS: add_mccormick_sum_product_constraints", flush=True)
+            
             for j, pair_index in enumerate(selected):
               i, r = map(int, pairs[pair_index])
 
