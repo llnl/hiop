@@ -17,7 +17,7 @@ from ..surrogate_modeling.krg import smt_theta_bounds
 from .acquisition import LCBacquisition, EIacquisition
 from ..problems.problem import Problem
 from ..utils.util import Evaluator, Logger
-from .bnbalgorithm import BnBAlgorithm, AffordableLCBTransfer, select_cv_batch
+from .bnbalgorithm import BnBAlgorithm, AffordableLCBTransfer, select_cv_batch, stats_root_lcb_hull
 from .opt_utils import minimizer_wrapper
 from .optproblem import IpoptProb
 import os
@@ -816,13 +816,28 @@ class BOAlgorithm(BOAlgorithmBase):
           restart_transfer = self._bnb_affordable_transfer
           # AffordableTransfer from the paper: callback describes exactly one GP update.
           self._bnb_affordable_transfer = None
-          
+
         bnb.initialize(partition=self.bnb_partition, transfer_lower_bound=restart_transfer)
         n_initial_boxes = len(bnb.leaf_partition.leaves)
-        # Run BnB optimization
+        # Preserve the root relaxation bound before BnB modifies LLB.
+        root_info = None
+
+        if bnb.diagnostics and isinstance(acqf, LCBacquisition):
+          if self.bnb_partition is None:
+            root_info = (float(bnb.LLB), getattr(bnb, "_last_lcb_bound_mode", None),)
+
+        # Run BnB optimization normally.
         best_xopt = bnb.optimize()
         acq_wall_s += perf_counter() - t_acq
 
+        # Root-level kernel convexification diagnostics.
+        # Run before the GP is modified or retrained.
+        if bnb.diagnostics and isinstance(acqf, LCBacquisition):
+          print(stats_root_lcb_hull(bnb, root_info=root_info,
+                                    sobol_log2=int(os.environ.get("HIOP_DIAG_HULL_LOG2", "10")),
+                                    max_candidates=int(os.environ.get("HIOP_DIAG_HULL_CANDIDATES", "256"))),
+                flush=True)
+        
         bnb_stats.update(bnb_num_branches=int(bnb.num_branches),
                          bnb_num_initial_boxes=int(n_initial_boxes),
                          bnb_time=float(bnb.elapsed_bnb_time),

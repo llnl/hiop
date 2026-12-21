@@ -978,9 +978,15 @@ def run_async_search(
       log.info(leaf_diagnostic(glb_leaf, "LLB    leaf:"))
       log.info(leaf_diagnostic(inc_leaf, "INCUMB leaf:"))
       
-      log.info("LLB    leaf conic relax\n" + " "*8 + glb_leaf.metadata["diagnostics"].replace("\n", "\n"+" "*8))
-      log.info("INCUMB leaf conic relax\n" + " "*8 + inc_leaf.metadata["diagnostics"].replace("\n", "\n"+" "*8))
+      #log.info("LLB    leaf conic relax\n" + " "*8 + glb_leaf.metadata["diagnostics"].replace("\n", "\n"+" "*8))
+      #log.info("INCUMB leaf conic relax\n" + " "*8 + inc_leaf.metadata["diagnostics"].replace("\n", "\n"+" "*8))
+      for prefix, leaf in (("LLB   ", glb_leaf), ("INCUMB", inc_leaf),):
+        diagnostics = leaf.metadata.get("diagnostics")
 
+        if diagnostics:
+          log.info(prefix + " leaf conic relax\n" + " "*8 + diagnostics.replace("\n", "\n" + " "*8))
+        else:
+          log.info(prefix + " leaf conic relax: " "diagnostics unavailable for this leaf")
   
   def make_brancher() -> Any:
     return brancher_type(algorithm.acqf, LUB=store.incumbent_value, epsilon_prune=algorithm.epsilon_prune,
