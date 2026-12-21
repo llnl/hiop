@@ -1236,6 +1236,771 @@ def mode6_scaled_logproduct_bounds(owner, l, u, pairs, scale_shift):
 
   return lo, hi
 
+def mode6_pairvar_cuts(owner, l, u, zetavar, loss_shift_var, loss_offset,
+                       scale_shift, kscale, max_cuts=8, eta=0.9,
+                       score_tol=1.e-7):
+  """Construct selected pairwise variance constraints
+  at the current mode-6 relaxation optimizer.
+
+  No explicit kernel-product variables are introduced.
+
+  Returns
+  -------
+  cuts : list
+      Additional convex quadratic constraints.
+  info : dict
+      Pair selection and violation statistics.
+  """
+
+  C = np.asarray(owner.C, dtype=float)
+  n = C.shape[0]
+
+  if not 0.0 < eta < 1.0:
+    raise ValueError("eta must belong to (0,1)")
+
+  zeta = np.asarray(zetavar.value, dtype=float).ravel()
+
+  scaled_lam = -loss_shift_var - loss_offset
+  lam = np.asarray(scaled_lam.value, dtype=float).ravel()
+
+  kscale = np.asarray(kscale, dtype=float).ravel()
+
+  if not (np.all(np.isfinite(zeta)) and np.all(np.isfinite(lam))):
+    raise FloatingPointError("Nonfinite relaxation solution")
+
+  # ----------------------------------------------------------
+  # 1. All off-diagonal kernel pairs.
+  # ----------------------------------------------------------
+  ii, rr = np.triu_indices(n, k=1)
+  pairs = np.column_stack((ii, rr))
+
+  info = {"npairs": len(pairs), "nviolated": 0, "ncuts": 0, "max_score": 0.0, "max_cut_vio": 0.0, "selected": [],}
+
+  if len(pairs) == 0 or max_cuts <= 0:
+    return [], info
+
+  sigL, sigU = mode6_scaled_logproduct_bounds(owner, l, u, pairs, scale_shift)
+
+  if (not np.all(np.isfinite(sigL)) or not np.all(np.isfinite(sigU)) or np.any(sigL > sigU)):
+    raise FloatingPointError("Invalid log-product bounds")
+
+  # ----------------------------------------------------------
+  # 2. Upper exponential secants for scaled products.
+  # ----------------------------------------------------------
+  width = sigU - sigL
+
+  with np.errstate(under="ignore"):
+    pU_raw = np.exp(sigU)
+    pU = np.nextafter(pU_raw, np.inf)
+
+    slope = np.zeros_like(width)
+
+    np.divide(-pU_raw * np.expm1(-width), width, out=slope, where=width > 1.e-12,)
+
+    slope = np.nextafter(slope, 0.0)
+
+    product_scale = kscale[ii] * kscale[rr]
+
+  # Upper secant evaluated at the relaxation optimizer.
+  sir = lam[ii] + lam[rr]
+  U_scaled = pU - slope * (sigU - sir)
+
+  # Rank-one violations in scaled kernel space.
+  violation = zeta[ii] * zeta[rr] - U_scaled
+  active = ((violation > 1.e-8) & (pU_raw >= np.finfo(float).tiny) & (product_scale >= np.finfo(float).tiny))
+  info["nviolated"] = int(np.count_nonzero(active))
+
+  if not np.any(active):
+    return [], info
+
+  # ----------------------------------------------------------
+  # 3. Rank pairs by their predicted variance tightening.
+  #
+  # g_ir = C.T @ (e_i - e_r)
+  # rho_ir = eta / ||g_ir||^2
+  # ----------------------------------------------------------
+  candidates = np.flatnonzero(active)
+  G = C[ii[candidates], :] - C[rr[candidates], :]
+
+  denom = np.einsum("ij,ij->i", G, G)
+  valid = np.isfinite(denom) & (denom > 1.e-12)
+
+  rho = np.zeros_like(denom)
+  rho[valid] = eta / denom[valid]
+
+  scores = (4.0 * rho * product_scale[candidates] * violation[candidates])
+  scores[~valid] = 0.0
+
+  info["max_score"] = float(np.max(scores))
+  order = np.argsort(-scores, kind="stable")
+
+  # ----------------------------------------------------------
+  # 4. Constant-trend GP projection.
+  #
+  # P = I - q*q.T, where q is the normalized
+  # C^{-1}*ones vector.
+  # ----------------------------------------------------------
+  q = linalg.solve_triangular(C, np.ones(n), lower=True)
+  q /= np.linalg.norm(q)
+  P = np.eye(n) - np.outer(q, q)
+
+  # Check consistency with the existing GP variance model.
+  M = -0.5 * np.asarray(owner.A_obj, dtype=float)
+  M = 0.5 * (M + M.T)
+
+  projection_error = float(np.linalg.norm(P - M, ord="fro"))
+
+  if projection_error > 1.e-7:
+    raise RuntimeError("Pairwise variance: inconsistent GP projection")
+
+  sigma2 = float(owner.sigma2)
+  sigma_f = np.sqrt(sigma2)
+
+  b = np.asarray(owner.b_obj, dtype=float).ravel()
+  c = float(np.asarray(owner.c_obj).reshape(()))
+
+  z = owner.X[:-1]
+  s = owner.X[-1]
+
+  # P*z without explicitly multiplying by a dense matrix.
+  Pz = z - cp.multiply(q, q @ z)
+
+  rhs_base = c + b @ z
+
+  # Stable evaluation of 1 - sqrt(1-eta).
+  tau = eta / (1.0 + np.sqrt(1.0 - eta))
+
+  # ----------------------------------------------------------
+  # 5. Construct the selected convex quadratic constraints.
+  # ----------------------------------------------------------
+  cuts = []
+
+  for t in order:
+    if len(cuts) >= max_cuts:
+      break
+    if scores[t] <= score_tol:
+      break
+    j = candidates[t]
+    i, r = int(ii[j]), int(rr[j])
+    gij = G[t]
+    rho_ir = float(rho[t])
+    # Unit vector in the direction of g_ir.
+    v = gij / np.sqrt(denom[t])
+    # Remove numerical contamination in the trend direction.
+    a = v - q * (q @ v)
+    anorm = np.linalg.norm(a)
+
+    if anorm <= 1.e-12:
+      continue
+
+    a /= anorm
+
+    # Allow for floating-point discrepancy between the
+    # GP projection and the projected pair direction.
+    pad = projection_error + 2.0 * eta * np.linalg.norm(a - v) + 1.e-10 * (1.0 + abs(c) + np.linalg.norm(b) + rho_ir * (kscale[i] + kscale[r])**2)
+
+    if scores[t] <= score_tol + pad:
+      continue
+
+    # Factor of the PSD rank-one downdate:
+    #
+    # ||Pz - tau*a*(a.T*z)||^2
+    #   = z.T @ (P - rho_ir*g_ir*g_ir.T) @ z
+    #
+    # in exact arithmetic.
+    residual = Pz - tau * cp.multiply(a, a @ z)
+
+    # Physical kernel sum, using scaled variables.
+    ksum = (kscale[i] * zetavar[i] + kscale[r] * zetavar[r])
+
+    # Affine upper exponential secant in scaled space.
+    sir_expr = scaled_lam[i] + scaled_lam[r]
+    Uir_scaled = (float(pU[j]) - float(slope[j]) * (float(sigU[j]) - sir_expr))
+
+    # Convert the product secant to physical k units.
+    Uir = float(product_scale[j]) * Uir_scaled
+
+    # New convex variance constraint.
+    lhs = (cp.square(s / sigma_f) + cp.sum_squares(residual) + cp.square(np.sqrt(rho_ir) * ksum))
+
+    rhs = rhs_base + 4.0 * rho_ir * Uir + pad
+
+    cut = lhs <= rhs
+
+    if not cut.is_dcp():
+      raise RuntimeError("Pairwise variance cut is not DCP")
+
+    # Actual violation at the current relaxation solution.
+    cut_vio = float(np.max(cut.violation()))
+
+    if cut_vio <= score_tol:
+      continue
+
+    cuts.append(cut)
+    info["selected"].append((i, r))
+    info["max_cut_vio"] = max(info["max_cut_vio"], cut_vio)
+  info["ncuts"] = len(cuts)
+  return cuts, info
+
+def mode6_pairvar_resolve(owner, prob0, cons, l, u,
+                          zetavar, loss_shift_var, loss_offset,
+                          scale_shift, kscale,
+                          opt_tol, opt_rel_tol, max_iters):
+  """Optionally strengthen the mode-6 LCB relaxation.
+
+  HIOP_MODE6_PAIRVAR:
+    off   : original behavior
+    probe : root comparison, retain original bound
+    root  : use strengthened bound at root only
+    all   : use strengthened bound at every BnB box
+  """
+
+  scope = os.environ.get("HIOP_MODE6_PAIRVAR", "off").strip().lower()
+
+  L0 = float(prob0.value)
+
+  if scope == "off":
+    return L0, prob0
+
+  if scope not in ("probe", "root", "all"):
+    raise ValueError(f"Unknown pairvar mode: {scope}")
+
+  limits = np.asarray(owner.gpsurrogate.xlimits)
+
+  is_root = (np.array_equal(l, limits[:, 0]) and np.array_equal(u, limits[:, 1]))
+
+  if not is_root and scope != "all":
+    return L0, prob0
+
+  max_cuts = int(os.environ.get("HIOP_MODE6_PAIRVAR_MAX_CUTS", "8"))
+
+  eta = float(os.environ.get("HIOP_MODE6_PAIRVAR_ETA", "0.9"))
+
+  t0 = time.perf_counter()
+
+  # Preserve baseline primal and dual solutions.
+  # Important for probe mode and failed strengthened solves.
+  variables = prob0.variables()
+
+  dual_variables = [dv for con in prob0.constraints for dv in con.dual_variables]
+
+  saved = [(var, None if var.value is None else np.array(var.value, copy=True)) for var in variables + dual_variables]
+
+  adopt = False
+  L1 = L0
+  status = "not_run"
+
+  info = {"npairs": 0, "nviolated": 0, "ncuts": 0, "max_score": 0.0, "max_cut_vio": 0.0, "selected": [],}
+
+  try:
+
+    cuts, info = mode6_pairvar_cuts(owner, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, max_cuts=max_cuts, eta=eta,)
+
+    if cuts:
+
+      prob1 = cp.Problem(cp.Minimize(owner.obj2), list(cons) + cuts)
+
+      L1 = float(prob1.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, tol_gap_abs=opt_tol, tol_gap_rel=opt_rel_tol,
+                             max_iter=max_iters, max_threads=1, warm_start=True, verbose=False,))
+
+      status = str(prob1.status)
+      numerical_tol = max(10.0 * opt_tol, 10.0 * opt_rel_tol * max(1.0, abs(L0), abs(L1)))
+      if (prob1.status == cp.OPTIMAL and np.isfinite(L1)):
+        if L1 < L0 - numerical_tol:
+          status = "nonmonotone"
+
+        elif scope != "probe":
+          # Conservative margin consistent with the
+          # existing numerical bounding approach.
+          L1_safe = L1 - numerical_tol
+
+          if L1_safe > L0:
+            adopt = True
+
+    else:
+      status = "no_violated_cuts"
+
+  except Exception as exc:
+    status = ("failed_" + type(exc).__name__)
+
+    if is_root:
+      print(f"MODE6_PAIRVAR_FAILED {exc}", flush=True)
+
+  finally:
+    if not adopt:
+
+      # Preserve original relaxation solution and its duals.
+      for var, value in saved:
+        var.save_value(value)
+
+  if is_root:
+    selected = ",".join(f"{i}:{r}" for i, r in info["selected"])
+
+    print(
+      f"MODE6_PAIRVAR "
+      f"kernel={owner.kernel_spec} "
+      f"power={getattr(owner, 'p', np.nan)} "
+      f"ntrain={len(owner.gamma)} "
+      f"scope={scope} "
+      f"npairs={info['npairs']} "
+      f"nviolated={info['nviolated']} "
+      f"ncuts={info['ncuts']} "
+      f"L0={L0:.12e} "
+      f"L1={L1:.12e} "
+      f"improvement={L1-L0:.12e} "
+      f"max_score={info['max_score']:.12e} "
+      f"max_cut_vio={info['max_cut_vio']:.12e} "
+      f"eta={eta:.4f} "
+      f"adopted={int(adopt)} "
+      f"status={status} "
+      f"wall_s={time.perf_counter()-t0:.6e} "
+      f"pairs={selected}",
+      flush=True
+    )
+
+  if adopt:
+    return L1_safe, prob1
+
+  return L0, prob0
+
+def stats_mode6_rankone(owner, l, u, zetavar, loss_shift_var, loss_offset,
+                        scale_shift, zetaL, zetaU, tol=1.e-7):
+  """Check feasibility of P = zeta*zeta^T in the lifted
+  exponential/McCormick product relaxation.
+
+  Checks all pairs, including diagonal entries.
+  No additional optimization solves.
+  """
+
+  zeta = np.asarray(zetavar.value, dtype=float).ravel()
+
+  lam = (-np.asarray(loss_shift_var.value, dtype=float).ravel() - np.asarray(loss_offset, dtype=float).ravel())
+
+  n = len(zeta)
+
+  if not (np.all(np.isfinite(zeta)) and np.all(np.isfinite(lam))):
+    raise FloatingPointError("Nonfinite relaxation solution")
+
+  # All pairs, including diagonal.
+  i, r = np.triu_indices(n)
+  pairs = np.column_stack((i, r))
+
+  # Bounds on log(zeta_i * zeta_r).
+  sigL, sigU = mode6_scaled_logproduct_bounds(owner, l, u, pairs, scale_shift)
+
+  # Rank-one candidate and associated log-product.
+  pir = zeta[i] * zeta[r]
+  sir = lam[i] + lam[r]
+
+  with np.errstate(under="ignore"):
+    pL_raw = np.exp(sigL)
+    pU_raw = np.exp(sigU)
+    exp_sir = np.exp(sir)
+
+  # Match the numerical screening in the modified
+  # add_mccormick_sum_product_constraints().
+  active = pU_raw >= np.finfo(float).tiny
+
+  if not np.any(active):
+    return (f"MODE6_RANKONE ntrain={n} " "interpretation=no_active_pairs")
+
+  if np.any(sigL > sigU):
+    raise FloatingPointError("Invalid product log bounds")
+
+  pL = np.nextafter(pL_raw, 0.0)
+  pU = np.nextafter(pU_raw, np.inf)
+
+  # ------------------------------------------------------------
+  # 1. Upper exponential envelope.
+  # ------------------------------------------------------------
+  width = sigU - sigL
+  slope = np.zeros_like(width)
+
+  np.divide(-pU_raw * np.expm1(-width), width, out=slope, where=width > 1.e-12)
+
+  slope = np.nextafter(slope, 0.0)
+
+  secant = pU - slope * (sigU - sir)
+
+  vio_secant = np.maximum(pir - secant, 0.0)
+
+  # ------------------------------------------------------------
+  # 2. Lower exponential envelope.
+  # ------------------------------------------------------------
+  vio_exp = np.maximum(exp_sir - pir, 0.0)
+
+  # ------------------------------------------------------------
+  # 3. Four McCormick inequalities.
+  # ------------------------------------------------------------
+  li, ui = zetaL[i], zetaU[i]
+  lr, ur = zetaL[r], zetaU[r]
+
+  zi, zr = zeta[i], zeta[r]
+
+  mcL1 = li*zr + lr*zi - li*lr
+  mcL2 = ui*zr + ur*zi - ui*ur
+  mcU1 = ui*zr + lr*zi - ui*lr
+  mcU2 = li*zr + ur*zi - li*ur
+
+  vio_mc = np.maximum.reduce([mcL1 - pir, mcL2 - pir, pir - mcU1, pir - mcU2, np.zeros_like(pir)])
+
+  # ------------------------------------------------------------
+  # 4. Bounds on auxiliary variables.
+  # ------------------------------------------------------------
+  vio_log = np.maximum.reduce([sigL - sir, sir - sigU, np.zeros_like(sir)])
+
+  vio_product = np.maximum.reduce([pL - pir, pir - pU, -pir, np.zeros_like(pir)])
+
+  # Original bounds on the scaled kernel variables.
+  vio_zeta = float(np.max(np.maximum.reduce([zetaL - zeta, zeta - zetaU, np.zeros_like(zeta)])))
+
+  # ------------------------------------------------------------
+  # 5. Aggregate violations.
+  # ------------------------------------------------------------
+  vio = np.maximum.reduce([vio_secant, vio_exp, vio_mc, vio_log, vio_product])
+  bad = active & (vio > tol)
+  bad_secant = active & (vio_secant > tol)
+
+  nbad = int(np.count_nonzero(bad))
+  nbad_diag = int(np.count_nonzero(bad & (i == r)))
+  nbad_offdiag = int(np.count_nonzero(bad & (i != r)))
+
+  # Pair with largest violation.
+  worst = int(np.argmax(np.where(active, vio, -np.inf)))
+
+  maxvio = float(vio[worst])
+
+  feasible = nbad == 0 and vio_zeta <= tol
+
+  interpretation = ("rankone_feasible" if feasible else "rankone_infeasible")
+
+  return (
+    f"MODE6_RANKONE "
+    f"kernel={owner.kernel_spec} "
+    f"power={getattr(owner, 'p', np.nan)} "
+    f"ntrain={n} "
+    f"npairs={len(pairs)} "
+    f"nactive={np.count_nonzero(active)} "
+    f"nskipped={np.count_nonzero(~active)} "
+    f"nbad={nbad} "
+    f"nbad_diag={nbad_diag} "
+    f"nbad_offdiag={nbad_offdiag} "
+    f"nbad_secant={np.count_nonzero(bad_secant)} "
+    f"maxvio={maxvio:.10e} "
+    f"maxvio_secant={np.max(vio_secant[active]):.10e} "
+    f"maxvio_exp={np.max(vio_exp[active]):.10e} "
+    f"maxvio_mc={np.max(vio_mc[active]):.10e} "
+    f"maxvio_log={np.max(vio_log[active]):.10e} "
+    f"maxvio_product={np.max(vio_product[active]):.10e} "
+    f"maxvio_zeta={vio_zeta:.10e} "
+    f"worst_pair={i[worst]},{r[worst]} "
+    f"worst_pir={pir[worst]:.10e} "
+    f"worst_secant={secant[worst]:.10e} "
+    f"tol={tol:.1e} "
+    f"interpretation={interpretation}"
+  )
+
+
+def mode6_fullmoment_constraints(owner, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU):
+  """Full scaled kernel-product moment relaxation.
+
+  Returns
+  -------
+  mom_cons : list
+      PSD moment consistency, product envelopes,
+      McCormick constraints, and lifted kernel norm.
+
+  var_cons : list
+      Lifted posterior variance constraint.
+
+  M : cp.Variable
+      Symmetric scaled kernel-product moment matrix.
+  """
+
+  C = np.asarray(owner.C, dtype=float)
+  n = C.shape[0]
+
+  kscale = np.asarray(kscale, dtype=float).ravel()
+  zetaL = np.asarray(zetaL, dtype=float).ravel()
+  zetaU = np.asarray(zetaU, dtype=float).ravel()
+
+  zeta = zetavar
+  lam = -loss_shift_var - loss_offset
+
+  # ----------------------------------------------------------
+  # 1. Full symmetric moment matrix.
+  # ----------------------------------------------------------
+  M = cp.Variable((n, n), symmetric=True, name="kernel_moment")
+
+  zeta_col = cp.reshape(zeta, (n, 1), order="F")
+
+  moment_block = cp.bmat([
+    [np.ones((1, 1)), zeta_col.T],
+    [zeta_col, M],
+  ])
+
+  mom_cons = [
+    moment_block >> 0
+  ]
+
+  # ----------------------------------------------------------
+  # 2. All pairs, including the diagonal.
+  # ----------------------------------------------------------
+  ii, rr = np.triu_indices(n)
+  pairs = np.column_stack((ii, rr))
+
+  pir = M[ii, rr]
+  sir = lam[ii] + lam[rr]
+
+  sigL, sigU = mode6_scaled_logproduct_bounds(
+    owner, l, u, pairs, scale_shift
+  )
+
+  if (
+      not np.all(np.isfinite(sigL))
+      or not np.all(np.isfinite(sigU))
+      or np.any(sigL > sigU)
+  ):
+    raise FloatingPointError(
+      "Invalid moment log-product bounds"
+    )
+
+  width = sigU - sigL
+
+  with np.errstate(under="ignore"):
+
+    pL_raw = np.exp(sigL)
+    pU_raw = np.exp(sigU)
+
+    pL = np.nextafter(pL_raw, 0.0)
+    pU = np.nextafter(pU_raw, np.inf)
+
+    slope = np.zeros_like(width)
+
+    np.divide(
+      -pU_raw * np.expm1(-width),
+      width,
+      out=slope,
+      where=width > 1.e-12
+    )
+
+    slope = np.nextafter(slope, 0.0)
+
+  # ----------------------------------------------------------
+  # 3. Product and log-product bounds.
+  # ----------------------------------------------------------
+  mom_cons += [
+    sir >= sigL,
+    sir <= sigU,
+    pir >= pL,
+    pir <= pU,
+  ]
+
+  # ----------------------------------------------------------
+  # 4. Exponential lower and upper envelopes.
+  # ----------------------------------------------------------
+  active = np.flatnonzero(
+    pU_raw >= np.finfo(float).tiny
+  )
+
+  if active.size > 0:
+
+    mom_cons += [
+      cp.ExpCone(
+        sir[active],
+        np.ones(active.size),
+        pir[active]
+      ),
+
+      pir[active] <= (
+        pU[active]
+        - cp.multiply(
+          slope[active],
+          sigU[active] - sir[active]
+        )
+      ),
+    ]
+
+  # ----------------------------------------------------------
+  # 5. All four McCormick inequalities.
+  # ----------------------------------------------------------
+  li, ui = zetaL[ii], zetaU[ii]
+  lr, ur = zetaL[rr], zetaU[rr]
+
+  zi, zr = zeta[ii], zeta[rr]
+
+  mul = cp.multiply
+
+  mom_cons += [
+    pir >= mul(li, zr) + mul(lr, zi) - li*lr,
+    pir >= mul(ui, zr) + mul(ur, zi) - ui*ur,
+    pir <= mul(ui, zr) + mul(lr, zi) - ui*lr,
+    pir <= mul(li, zr) + mul(ur, zi) - li*ur,
+  ]
+
+  # ----------------------------------------------------------
+  # 6. Map scaled kernel moments to whitened moments.
+  #
+  # z = T*zeta, T = C^{-1}*diag(kscale)
+  # ----------------------------------------------------------
+  T = linalg.solve_triangular(C, np.diag(kscale), lower=True)
+
+  P = -0.5 * np.asarray(owner.A_obj, dtype=float)
+  P = 0.5 * (P + P.T)
+
+  A_scaled = T.T @ P @ T
+  A_scaled = 0.5 * (A_scaled + A_scaled.T)
+
+  G_scaled = T.T @ T
+  G_scaled = 0.5 * (G_scaled + G_scaled.T)
+
+  # ----------------------------------------------------------
+  # 7. Lifted norm constraint.
+  #
+  # Every actual whitened kernel vector satisfies ||z|| <= 1.
+  # Therefore E[||z||^2] <= 1.
+  # ----------------------------------------------------------
+  mom_cons.append(cp.sum(cp.multiply(G_scaled, M)) <= 1.0)
+
+  # ----------------------------------------------------------
+  # 8. Lifted posterior variance constraint.
+  # ----------------------------------------------------------
+  sigma2 = float(owner.sigma2)
+
+  b = np.asarray(owner.b_obj, dtype=float).ravel()
+  c = float(np.asarray(owner.c_obj).reshape(()))
+
+  z = owner.X[:-1]
+  s = owner.X[-1]
+
+  var_cons = [cp.square(s / np.sqrt(sigma2)) + cp.sum(cp.multiply(A_scaled, M)) <= c + b @ z]
+
+  return mom_cons, var_cons, M
+
+def mode6_fullmoment_probe(owner, prob0, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU):
+  """Compare full moment relaxations at the root.
+
+  Diagnostic only: always restore the original mode-6
+  primal and dual solutions.
+  """
+
+  if os.environ.get(
+      "HIOP_MODE6_MOMENT_PROBE", "0"
+  ) != "1":
+    return
+
+  limits = np.asarray(owner.gpsurrogate.xlimits)
+
+  is_root = (
+    np.array_equal(l, limits[:, 0])
+    and np.array_equal(u, limits[:, 1])
+  )
+
+  if not is_root:
+    return
+
+  n = len(owner.gamma)
+
+  # Optional restriction to selected GP sizes.
+  sizes = os.environ.get("HIOP_MODE6_MOMENT_NTRAIN", "").strip()
+
+  if sizes:
+    selected_sizes = {int(v) for v in sizes.split(",")}
+    if n not in selected_sizes:
+      return
+
+  L0 = float(prob0.value)
+  LK = np.nan
+  LV = np.nan
+  statusK = "not_run"
+  statusV = "not_run"
+  timeK = np.nan
+  timeV = np.nan
+  eigK = np.nan
+  eigV = np.nan
+
+  # Save all baseline primal and dual values.
+  variables = list(prob0.variables())
+
+  dual_variables = [dv for con in prob0.constraints for dv in con.dual_variables]
+
+  saved = [(var, None if var.value is None else np.array(var.value, copy=True)) for var in variables + dual_variables]
+
+  tol = float(os.environ.get("HIOP_MODE6_MOMENT_TOL", "1.e-7"))
+
+  def solve(problem):
+
+    t0 = time.perf_counter()
+
+    value = problem.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, tol_gap_abs=tol, tol_gap_rel=tol, tol_feas=tol, max_iter=500, max_threads=1, verbose=False)
+
+    elapsed = time.perf_counter() - t0
+
+    return float(value), str(problem.status), elapsed
+
+  def moment_min_eig(M):
+
+    if M.value is None or zetavar.value is None:
+      return np.nan
+
+    zeta = np.asarray(zetavar.value).ravel()
+    covariance = (np.asarray(M.value) - np.outer(zeta, zeta))
+    covariance = 0.5 * (covariance + covariance.T)
+    return float(np.linalg.eigvalsh(covariance)[0])
+
+  try:
+    mom_cons, var_cons, M = (mode6_fullmoment_constraints(owner, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU))
+    # --------------------------------------------------------
+    # Full moment constraints, original variance.
+    # --------------------------------------------------------
+    probK = cp.Problem(
+      prob0.objective,
+      list(prob0.constraints) + mom_cons
+    )
+
+    LK, statusK, timeK = solve(probK)
+
+    eigK = moment_min_eig(M)
+
+    # --------------------------------------------------------
+    # Full moment constraints, lifted variance.
+    # --------------------------------------------------------
+    probV = cp.Problem(prob0.objective, list(prob0.constraints) + mom_cons + var_cons)
+
+    LV, statusV, timeV = solve(probV)
+
+    eigV = moment_min_eig(M)
+
+  except Exception as exc:
+    print(f"MODE6_MOMENT_FAILED " f"ntrain={n} error={exc}", flush=True)
+
+  finally:
+
+    # The SDP results must not affect the BnB search.
+    for var, value in saved:
+      var.save_value(value)
+
+  print(
+    f"MODE6_MOMENT "
+    f"kernel={owner.kernel_spec} "
+    f"power={getattr(owner, 'p', np.nan)} "
+    f"ntrain={n} "
+    f"nproducts={n*(n+1)//2} "
+    f"L0={L0:.12e} "
+    f"LK={LK:.12e} "
+    f"LV={LV:.12e} "
+    f"gain_kernel={LK-L0:.12e} "
+    f"gain_variance={LV-LK:.12e} "
+    f"gain_total={LV-L0:.12e} "
+    f"statusK={statusK} "
+    f"statusV={statusV} "
+    f"mineigK={eigK:.6e} "
+    f"mineigV={eigV:.6e} "
+    f"timeK={timeK:.6e} "
+    f"timeV={timeV:.6e}",
+    flush=True
+  )
+
 def select_mode6_ratio_rows(pairs, deltaL, deltaU, zetaL, zetaU, importance,
                             max_pairs, log_tol=1.e-10, path_screen=True):
   """Return (src, dst, a, b) rows: a*zeta[dst] <= b*zeta[src]. 
@@ -1406,6 +2171,10 @@ class GPBoundComputationCommon:
     # opt_mode = 4 (opt_mode 3 but with alternative to ratio constraints on k)
     cons = [self.cons2 >= 0, self.en1 @ self.X >= 0]
 
+    product_start = None
+    product_probe_L0 = None
+    product_probe_ncons = 0
+    
     diagnostics_output = ""
 
     # opt_mode 5 and 6 enforce these as self.C2 @ self.X == kvec, with kvec being a scaling of the new
@@ -1754,6 +2523,8 @@ class GPBoundComputationCommon:
           if product_mode not in ("off", "simple", "ratio_informed", "mccormick", "all"):
             raise ValueError(f"Unknown product mode: {product_mode}")
 
+          product_start = len(cons)
+          
           if product_mode != "off":
             use_simple = product_mode in ("simple", "all")
             use_ratio_informed = product_mode in ("ratio_informed", "all")
@@ -1813,6 +2584,31 @@ class GPBoundComputationCommon:
                 sir, pir = add_mccormick_sum_product_constraints(cons, zetavar[i], zetavar[r], scaled_lamvar[i], scaled_lamvar[r],
                                                                  float(zetaL[i]), float(zetaU[i]), float(zetaL[r]), float(zetaU[r]), sirL, sirU)
 
+        # Compare original and strengthened relaxations at root only.
+        if (opt_mode == 6 and mode == 0 and product_start is not None and os.environ.get("HIOP_MODE6_PRODUCT_PROBE", "0") == "1"):
+          limits = np.asarray(self.gpsurrogate.xlimits)
+          is_root = (np.array_equal(l, limits[:, 0]) and np.array_equal(u, limits[:, 1]))
+
+          if is_root:
+            product_probe_ncons = len(cons) - product_start
+
+            print(f"MODE6_PRODUCT_BUILD "
+                  f"mode={os.environ.get('HIOP_MODE6_PRODUCTS')} "
+                  f"ntrain={ntrain} "
+                  f"added_constraints={product_probe_ncons}",
+                  flush=True)
+
+            if product_probe_ncons > 0:
+              try:
+                prob0 = cp.Problem(cp.Minimize(self.obj2), cons[:product_start])
+                val0 = prob0.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, tol_gap_abs=1.e-8, tol_gap_rel=1.e-8, max_iter=300, max_threads=1)
+
+                if prob0.status == cp.OPTIMAL:
+                  product_probe_L0 = float(val0)
+
+              except Exception as exc:
+                print(f"MODE6_PRODUCT_PROBE_FAILED {exc}", flush=True)
+
     opt_tol = 1.e-8
     opt_rel_tol = 1.e-8
     for i in range(3):
@@ -1851,8 +2647,29 @@ class GPBoundComputationCommon:
             else:
               raise RuntimeError("LCB relaxation solver did not return an optimal solution")
 
+
+          # Selected pairwise variance strengthening.
+          if opt_mode == 6 and prob.status == cp.OPTIMAL:
+            acqf_L, prob = mode6_pairvar_resolve(self, prob, cons, l, u, zetavar, loss_shift_var, loss_offset,
+                                                 scale_shift, kscale, opt_tol, opt_rel_tol, max_iters,)
+            mode6_fullmoment_probe(self, prob, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU,)
+
           if self.diagnostics and opt_mode==6:
             diagnostics_output = ""
+
+            if(mode == 0 and prob.status == cp.OPTIMAL and os.environ.get("HIOP_MODE6_RANKONE_PROBE", "0") == "1"):
+              limits = np.asarray(self.gpsurrogate.xlimits)
+              
+              is_root = (np.array_equal(l, limits[:, 0]) and np.array_equal(u, limits[:, 1]))
+              
+              if is_root:
+                try:
+                  print(
+                    stats_mode6_rankone(self, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, zetaL, zetaU,), flush=True)
+                  
+                except Exception as exc:
+                  print(f"MODE6_RANKONE_FAILED {exc}", flush=True)
+            
             if (self.kernel_spec == "pow_exp" and float(self.p) == 2.0):
               diagnostics_output = stats_common_se_point(owner=self, l=l, u=u, xvar=xvar, wvar=wvar, lamvar=lamvar)
             
@@ -1862,6 +2679,12 @@ class GPBoundComputationCommon:
             if ratio_stats is not None:
               diagnostics_output += f"Mode-6 ratio selection: {ratio_stats}\n"
               
+            if product_probe_L0 is not None:
+             L0 = product_probe_L0
+             L1 = float(prob.value)
+
+             print(f"MODE6_PRODUCT_PROBE ntrain={ntrain} ncons={product_probe_ncons} L0={L0:.12e} L1={L1:.12e} "
+                   f"improvement={L1-L0:.12e} " f"status={prob.status}", flush=True)
           if opt_mode in (5,6):
             assert mode == 0
             self.save_expsec_weights(cons, lamvar, lamL, lamU)
