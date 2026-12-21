@@ -16,6 +16,7 @@ static bool parse_arguments(int argc,
                             bool& self_check,
                             bool& use_pardiso,
                             bool& use_resolve,
+                            bool& use_cudss,
                             bool& use_ginkgo,
                             bool& use_ginkgo_cuda,
                             bool& use_ginkgo_hip,
@@ -24,6 +25,7 @@ static bool parse_arguments(int argc,
   self_check = false;
   use_pardiso = false;
   use_resolve = false;
+  use_cudss = false;
   use_ginkgo = false;
   use_ginkgo_cuda = false;
   use_ginkgo_hip = false;
@@ -51,6 +53,8 @@ static bool parse_arguments(int argc,
         use_pardiso = true;
       } else if(std::string(argv[4]) == "-resolve") {
         use_resolve = true;
+      } else if(std::string(argv[4]) == "-cudss") {
+        use_cudss = true;
       } else if(std::string(argv[4]) == "-ginkgo") {
         use_ginkgo = true;
       } else if(std::string(argv[4]) == "-ginkgo_cuda") {
@@ -71,6 +75,8 @@ static bool parse_arguments(int argc,
         use_pardiso = true;
       } else if(std::string(argv[3]) == "-resolve") {
         use_resolve = true;
+      } else if(std::string(argv[3]) == "-cudss") {
+        use_cudss = true;
       } else if(std::string(argv[3]) == "-ginkgo") {
         use_ginkgo = true;
       } else if(std::string(argv[3]) == "-ginkgo_cuda") {
@@ -91,6 +97,8 @@ static bool parse_arguments(int argc,
         use_pardiso = true;
       } else if(std::string(argv[2]) == "-resolve") {
         use_resolve = true;
+      } else if(std::string(argv[2]) == "-cudss") {
+        use_cudss = true;
       } else if(std::string(argv[2]) == "-ginkgo") {
         use_ginkgo = true;
       } else if(std::string(argv[2]) == "-ginkgo_cuda") {
@@ -146,6 +154,13 @@ static bool parse_arguments(int argc,
     use_resolve = false;
   }
 #endif
+
+#ifndef HIOP_USE_CUDSS
+  if(use_cudss) {
+    printf("HiOp built without cuDSS support. Using default linear solver ...\n");
+    use_cudss = false;
+  }
+#endif
   return true;
 };
 
@@ -161,6 +176,7 @@ static void usage(const char* exeName)
       "default is 1.0]\n");
   printf("  '-pardiso': use Pardiso as the linear solver [optional]\n");
   printf("  '-resolve': use ReSolve as the linear solver [optional]\n");
+  printf("  '-cudss': use NVIDIA cuDSS as the linear solver [optional]\n");
   printf("  '-fr': force to reset feasibility in the 1st iteration [optional]\n");
   printf(
       "  '-selfcheck': compares the optimal objective with a previously saved value for the "
@@ -186,6 +202,7 @@ int main(int argc, char** argv)
   bool selfCheck = false;
   bool use_pardiso = false;
   bool use_resolve = false;
+  bool use_cudss = false;
   bool use_ginkgo = false;
   bool use_ginkgo_cuda = false;
   bool use_ginkgo_hip = false;
@@ -200,6 +217,7 @@ int main(int argc, char** argv)
                       selfCheck,
                       use_pardiso,
                       use_resolve,
+                      use_cudss,
                       use_ginkgo,
                       use_ginkgo_cuda,
                       use_ginkgo_hip,
@@ -244,6 +262,12 @@ int main(int argc, char** argv)
     nlp.options->SetIntegerValue("ir_inner_conv_cond", 2);
     nlp.options->SetStringValue("ir_inner_gs_scheme", "cgs2");
 #endif
+  }
+
+  if(use_cudss) {
+    nlp.options->SetStringValue("compute_mode", "hybrid");
+    nlp.options->SetStringValue("linear_solver_sparse", "cudss");
+    nlp.options->SetStringValue("duals_init_linear_solver_sparse", "cudss");
   }
 
   if(use_ginkgo) {

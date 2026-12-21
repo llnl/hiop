@@ -12,6 +12,7 @@ set(hiopLinAlg_INTERFACE_HEADERS
   hiopLinSolverSparseSTRUMPACK.hpp
   hiopLinSolverSparsePARDISO.hpp
   hiopLinSolverSparseReSolve.hpp
+  hiopLinSolverSymSparseCuDSS.hpp
   hiopLinSolverSparseHyKKT.hpp
   hiopLinSolverUMFPACKZ.hpp
   hiopLinSolverCholCuSparse.hpp
@@ -103,6 +104,10 @@ set(hiopLinAlg_RESOLVE_SRC
   hiopLinSolverSparseHyKKT.cpp
 )
 
+set(hiopLinAlg_CUDSS_SRC
+  hiopLinSolverSymSparseCuDSS.cpp
+)
+
 set(hiopLinAlg_CUSOLVER_CHOL_SRC
   hiopLinSolverCholCuSparse.cpp
 )
@@ -152,6 +157,10 @@ if(HIOP_SPARSE)
     endif(HIOP_USE_PARDISO)
     if(HIOP_USE_RESOLVE)
       list(APPEND hiopLinAlg_SRC ${hiopLinAlg_RESOLVE_SRC})
+    endif()
+    if(HIOP_USE_CUDSS)
+      list(APPEND hiopLinAlg_SRC ${hiopLinAlg_CUDSS_SRC})
+      set_source_files_properties(${hiopLinAlg_CUDSS_SRC} PROPERTIES LANGUAGE CUDA)
     endif()
     if(HIOP_USE_CUDA)
       list(APPEND hiopLinAlg_SRC ${hiopLinAlg_CUSOLVER_CHOL_SRC})

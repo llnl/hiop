@@ -74,6 +74,9 @@
 #ifdef HIOP_USE_RESOLVE
 #include "hiopLinSolverSparseReSolve.hpp"
 #endif
+#ifdef HIOP_USE_CUDSS
+#include "hiopLinSolverSymSparseCuDSS.hpp"
+#endif
 #ifdef HIOP_USE_GINKGO
 #include "hiopLinSolverSparseGinkgo.hpp"
 #endif
@@ -440,32 +443,33 @@ bool hiopDualsLsqUpdateLinsysAugSparse::instantiate_linear_solver(const char* li
       // Under gpu compute_mode, which is work in progress, the initialization should be done only using
       // GPU sparse linear solvers.
 
-#ifdef HIOP_USE_RESOLVE
-      if(compute_mode == "gpu") {
-        assert((linear_solver == "resolve" || linear_solver == "auto") &&
-               "the value for duals_init_linear_solver_sparse is invalid and should have been corrected during "
-               "options processing");
+#ifdef HIOP_USE_CUDSS
+      if(linear_solver == "cudss") {
+        ss_log << "LSQ linear solver --- KKT_SPARSE_XDYcYd linsys: cuDSS ";
+        lin_sys_ = new hiopLinSolverSymSparseCuDSS(n, nnz, nlp_);
       }
-      if(fact_acceptor == "inertia_correction") {
-        nlp_->log->printf(hovError,
-                          "LSQ linear solver with ReSolve does not support inertia correction. "
-                          "Please set option 'fact_acceptor' to 'inertia_free'.\n");
-        assert(false);
-        return false;
-      }
+#endif  // HIOP_USE_CUDSS
 
+#ifdef HIOP_USE_RESOLVE
       if(nullptr == lin_sys_ && (linear_solver == "resolve" || linear_solver == "auto")) {
+        if(fact_acceptor == "inertia_correction") {
+          nlp_->log->printf(hovError,
+                            "LSQ linear solver with ReSolve does not support inertia correction. "
+                            "Please set option 'fact_acceptor' to 'inertia_free'.\n");
+          assert(false);
+          return false;
+        }
         ss_log << "LSQ linear solver --- KKT_SPARSE_XDYcYd linsys: ReSolve ";
         lin_sys_ = new hiopLinSolverSymSparseReSolve(n, nnz, nlp_);
       }
-#else  // no ReSolve support
-       // under compute mode gpu, at this point we don't have a sparse linear solver
-      if(compute_mode == "gpu") {
+#endif  // HIOP_USE_RESOLVE
+
+      if(compute_mode == "gpu" && nullptr == lin_sys_) {
         if(linear_solver == "auto") {
           nlp_->log->printf(hovError,
-                            "HiOp was not built with a sparse GPU and cannot fullfil the requirement of the option "
+                            "HiOp has no sparse GPU solver selected and cannot fulfill the requirement of the option "
                             "'%s' set to '%s'. Either build with a supported GPU sparse solver or change compute "
-                            "mode to hybrid, which will allow using a CPU sparse solver.",
+                            "mode to hybrid, which will allow using a CPU sparse solver.\n",
                             linsol_opt,
                             linear_solver.c_str());
           assert(false);
@@ -473,16 +477,16 @@ bool hiopDualsLsqUpdateLinsysAugSparse::instantiate_linear_solver(const char* li
           nlp_->log->printf(hovError,
                             "Impossible to deploy the (CPU?) sparse linear solver specified by option '%s' set to "
                             "'%s' under gpu compute mode. Either build with a supported GPU sparse solver or change "
-                            "compute mode to hybrid, which will allow using CPU sparse solvers.",
+                            "compute mode to hybrid, which will allow using CPU sparse solvers.\n",
                             linsol_opt,
                             linear_solver.c_str());
           assert(false);
         }
         return false;
       }
-#endif
 
-      assert(compute_mode == "hybrid" || compute_mode == "auto");
+      assert(compute_mode == "hybrid" || compute_mode == "auto" ||
+             (compute_mode == "gpu" && nullptr != lin_sys_));
 #if defined(HIOP_USE_STRUMPACK)
       if((nullptr == lin_sys_) && (linear_solver == "strumpack" || linear_solver == "auto")) {
         ss_log << "LSQ linear solver --- KKT_SPARSE_XDYcYd linsys: STRUMPACK ";

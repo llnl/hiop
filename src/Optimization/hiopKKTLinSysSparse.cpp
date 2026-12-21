@@ -60,6 +60,9 @@
 #ifdef HIOP_USE_RESOLVE
 #include "hiopLinSolverSparseReSolve.hpp"
 #endif
+#ifdef HIOP_USE_CUDSS
+#include "hiopLinSolverSymSparseCuDSS.hpp"
+#endif
 #ifdef HIOP_USE_GINKGO
 #include "hiopLinSolverSparseGinkgo.hpp"
 #endif
@@ -299,10 +302,10 @@ hiopLinSolverSymSparse* hiopKKTLinSysCompressedSparseXYcYd::determineAndCreateLi
   if(nullptr == linSys_) {
     int n = nx + neq + nineq;
 
-    assert(false == safe_mode_ && "KKT_SPARSE_XYcYd linsys does not support safe mode.");
-
     auto compute_mode = nlp_->options->GetString("compute_mode");
     auto linear_solver = nlp_->options->GetString("linear_solver_sparse");
+    assert((false == safe_mode_ || linear_solver == "cudss") &&
+           "KKT_SPARSE_XYcYd linsys supports safe mode only with cuDSS.");
     std::string linsol_actual = "[?]";
     if(compute_mode == "cpu") {
       ////////////////////////////////////////////////////////////////////////////////////////////////
@@ -372,9 +375,17 @@ hiopLinSolverSymSparse* hiopKKTLinSysCompressedSparseXYcYd::determineAndCreateLi
       ////////////////////////////////////////////////////////////////////////////////////////////////
       // compute mode hybrid or gpu
       ////////////////////////////////////////////////////////////////////////////////////////////////
-      assert(false == safe_mode_);
+      assert(false == safe_mode_ || linear_solver == "cudss");
       assert(nullptr == linSys_);
-      assert(compute_mode != "gpu" && "KKT_SPARSE_XYcYd linsys: GPU compute mode not supported at this time.");
+      assert((compute_mode != "gpu" || linear_solver == "cudss") &&
+             "KKT_SPARSE_XYcYd linsys: GPU compute mode requires cuDSS.");
+
+#ifdef HIOP_USE_CUDSS
+      if(linear_solver == "cudss") {
+        linSys_ = new hiopLinSolverSymSparseCuDSS(n, nnz, nlp_);
+        linsol_actual = "cuDSS";
+      }
+#endif  // HIOP_USE_CUDSS
 
 #ifdef HIOP_USE_RESOLVE
       if(nullptr == linSys_ && (linear_solver == "resolve" || linear_solver == "auto")) {
@@ -685,8 +696,22 @@ hiopLinSolverSymSparse* hiopKKTLinSysCompressedSparseXDYcYd::determineAndCreateL
     // safe mode
     /////////////////////////////////////////////////////////////////////////////////////////////
     if(safe_mode_) {
+#if defined(HIOP_USE_CUDSS)
+      const auto linear_solver = nlp_->options->GetString("linear_solver_sparse");
+      if(linear_solver == "cudss") {
+        linSys_ = new hiopLinSolverSymSparseCuDSS(n, nnz, nlp_);
+        nlp_->log->printf(hovWarning,
+                          "KKT_SPARSE_XDYcYd linsys: alloc cuDSS size %d (%d cons) (safe_mode=%d, %s)\n",
+                          n,
+                          neq + nineq,
+                          safe_mode_,
+                          compute_mode.c_str());
+        return dynamic_cast<hiopLinSolverSymSparse*>(linSys_);
+      }
+#endif  // HIOP_USE_CUDSS
+
       assert((compute_mode == "hybrid" || compute_mode == "cpu" || compute_mode == "auto") &&
-             "KKT_SPARSE_XDYcYd linsys: safe mode not currently supported with gpu compute mode.");
+             "KKT_SPARSE_XDYcYd linsys: safe mode in GPU compute mode requires cuDSS.");
 
       // for now we can only rely on MA57 as the safe mode linear solver
 #if defined(HIOP_USE_COINHSL)
@@ -783,6 +808,12 @@ hiopLinSolverSymSparse* hiopKKTLinSysCompressedSparseXDYcYd::determineAndCreateL
 
       // our first choice is cuSolver on hybrid compute mode
       assert(nullptr == linSys_);
+#ifdef HIOP_USE_CUDSS
+      if(linear_solver == "cudss") {
+        actual_lin_solver = "cuDSS";
+        linSys_ = new hiopLinSolverSymSparseCuDSS(n, nnz, nlp_);
+      }
+#endif  // HIOP_USE_CUDSS
 #ifdef HIOP_USE_RESOLVE
       if(nullptr == linSys_ && (linear_solver == "resolve" || linear_solver == "auto")) {
         auto* fact_acceptor_ic = dynamic_cast<hiopFactAcceptorIC*>(fact_acceptor_);
@@ -855,6 +886,16 @@ hiopLinSolverSymSparse* hiopKKTLinSysCompressedSparseXDYcYd::determineAndCreateL
       //       assert(false && "KKT_SPARSE_XDYcYd linsys: GPU compute mode not yet supported.");
       //       assert(false == safe_mode_);
       assert(nullptr == linSys_);
+
+#if defined(HIOP_USE_CUDSS)
+      if(linear_solver == "cudss") {
+        linSys_ = new hiopLinSolverSymSparseCuDSS(n, nnz, nlp_);
+        nlp_->log->printf(hovScalars,
+                          "KKT_SPARSE_XDYcYd linsys: alloc cuDSS size %d (%d cons) (gpu)\n",
+                          n,
+                          neq + nineq);
+      }
+#endif  // HIOP_USE_CUDSS
 
 #if defined(HIOP_USE_RESOLVE)
       if(nullptr == linSys_ && (linear_solver == "resolve" || linear_solver == "auto")) {

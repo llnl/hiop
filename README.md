@@ -77,6 +77,7 @@ $> cmake -DCMAKE_INSTALL_PREFIX=/usr/lib/hiop ..'
 ### Selected HiOp-specific build options
 * Enable/disable MPI: *-DHIOP_USE_MPI=[ON/OFF]* (by default ON)
 * GPU support: *-DHIOP_USE_CUDA=ON* for NVIDIA GPUs or *-DHIOP_USE_HIP=ON* for AMD GPUs. `HIOP_USE_GPU` is enabled automatically. MPI can be either off or on. For more build system options related to GPUs, see "Dependencies" section below.
+* NVIDIA cuDSS sparse symmetric-indefinite solver: *-DHIOP_USE_CUDSS=ON*. This requires *-DHIOP_USE_CUDA=ON* and cuDSS 1.0 or newer.
 * Enable/disable "developer mode" build that enforces more restrictive compiler rules and guidelines: *-DHIOP_DEVELOPER_MODE=ON*. This option is by default off.
 * Additional checks and self-diagnostics inside HiOp meant to detect abnormalities and help to detect bugs and/or troubleshoot problematic instances: *-DHIOP_DEEPCHECKS=[ON/OFF]* (by default ON). Disabling HIOP_DEEPCHECKS usually provides 30-40% execution speedup in HiOp. For full strength, it is recommended to use HIOP_DEEPCHECKS with debug builds. With non-debug builds, in particular the ones that disable the assert macro, HIOP_DEEPCHECKS does not perform all checks and, thus, may overlook potential issues.
 
@@ -102,6 +103,14 @@ HiOp requires C++20 because the latest supported RAJA and Umpire releases requir
 For a minimal build, HiOp requires LAPACK and BLAS. These dependencies are automatically detected by the build system. MPI is optional and by default enabled. To disable use cmake option '-DHIOP_USE_MPI=OFF'.
 
 Please note that HiOp supports GPU computations on NVIDIA and AMD hardware through the RAJA and Umpire performance portability libraries. Enable the desired backend with `-DHIOP_USE_CUDA=ON` or `-DHIOP_USE_HIP=ON`; CMake enables the internal `HIOP_USE_GPU` option automatically.
+
+On Linux systems with an NVIDIA GPU and CUDA 12 or CUDA 13, cuDSS 1.0 or newer can be enabled for sparse symmetric-indefinite KKT systems:
+
+```shell
+$> cmake -DHIOP_USE_CUDA=ON -DHIOP_USE_CUDSS=ON -Dcudss_DIR=/path/to/cudss/lib/cmake/cudss ..
+```
+
+cuDSS is distributed separately from the CUDA Toolkit. At runtime it is selected explicitly with `linear_solver_sparse=cudss`; it is not selected by `auto`. Sparse least-squares dual initialization can use it with `duals_init_linear_solver_sparse=cudss`. The first release supports the symmetric `xycyd` and `xdycyd` systems in hybrid or GPU compute mode and provides inertia for HiOp's inertia-correction path.
 
 ## Install with Spack
 
@@ -181,4 +190,3 @@ HiOp is written by Cosmin G. Petra (petra1@llnl.gov), Nai-Yuan Chiang (chiang7@l
 
 Copyright (c) 2017-2025, Lawrence Livermore National Security, LLC. All rights reserved. Produced at the Lawrence Livermore National Laboratory. LLNL-CODE-742473. HiOp is free software; you can modify it and/or redistribute it under the terms of the BSD 3-clause license. See [COPYRIGHT](/COPYRIGHT) and [LICENSE](/LICENSE) for complete copyright and license information.
  
-

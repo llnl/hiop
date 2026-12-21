@@ -9,6 +9,10 @@ if(@HIOP_USE_RESOLVE@ AND NOT TARGET ReSolve::ReSolve)
     PATH_SUFFIXES share/resolve/cmake)
 endif()
 
+if(@HIOP_USE_CUDSS@ AND NOT TARGET cudss)
+  find_dependency(cudss 1.0.0 CONFIG REQUIRED)
+endif()
+
 # Discover MPI on the consumer's system before loading the exported targets.
 # Compilers must be selected by the consuming project or a toolchain file,
 # never changed by a package configuration after project() has run.

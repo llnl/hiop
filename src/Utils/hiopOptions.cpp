@@ -912,9 +912,10 @@ void hiopOptionsNLP::register_options()
   //  - For KKTLinsys 'xycyd' and 'xdycyd'  (symmetric indefinite),
   //     - 'cpu' compute mode: ma57, pardiso, strumpack, and ginko are available and will be selected in this
   //     order under 'auto' or incompatible/unsupported value for 'linear_solver_sparse'
-  //     - 'hybrid' compute mode: resolve, strumpack, ma57, and pardiso and will be selected in this
+  //     - 'hybrid' compute mode: cuDSS is available by explicit request; resolve, strumpack, ma57, and pardiso
+  //       will be selected in this
   //     order under 'auto' or incompatible/unsupported value for 'linear_solver_sparse'
-  //     - 'gpu' compute mode: not supported with the above values for 'KKTLinsys'
+  //     - 'gpu' compute mode: cuDSS is available by explicit request
   // - For KKTLinsys 'condensed' and `normal` (symmetric positive definite system), under
   //     - 'cpu' compute mode only ma57 is supported (not efficient, use only for debugging)
   //     - 'hybrid' compute mode, cusolve-chol is supported and will be selected under 'auto' or
@@ -922,14 +923,15 @@ void hiopOptionsNLP::register_options()
   //     - 'gpu' compute mode: work in progress
 
   {
-    vector<string> range{"auto", "ma57", "pardiso", "strumpack", "resolve", "hykkt", "ginkgo", "cusolver-chol"};
+    vector<string> range{
+        "auto", "ma57", "pardiso", "strumpack", "resolve", "hykkt", "ginkgo", "cusolver-chol", "cudss"};
 
     register_str_option(
         "linear_solver_sparse",
         "auto",
         range,
-        "Selects among MA57, PARDISO, STRUMPACK, ReSolve, HyKKT, cuSOLVER's Cholesky or LU, and GINKGO for the "
-        "sparse linear solves.");
+        "Selects among MA57, PARDISO, STRUMPACK, ReSolve, HyKKT, cuSOLVER's Cholesky or LU, cuDSS, and GINKGO "
+        "for the sparse linear solves.");
   }
 
   // choose linear solver for duals intializations for sparse NLP problems
@@ -937,13 +939,13 @@ void hiopOptionsNLP::register_options()
   //  - when GPU mode is on, STRUMPACK is chosen by 'auto' if available
   //  - choosing option ma57 or pardiso with GPU being on, it results in no device being used in the linear solve!
   {
-    vector<string> range{"auto", "ma57", "pardiso", "resolve", "strumpack", "ginkgo"};
+    vector<string> range{"auto", "ma57", "pardiso", "resolve", "strumpack", "ginkgo", "cudss"};
 
     register_str_option(
         "duals_init_linear_solver_sparse",
         "auto",
         range,
-        "Selects among MA57, PARDISO, ReSolve, cuSOLVER, STRUMPACK, and GINKGO for the sparse linear solves.");
+        "Selects among MA57, PARDISO, ReSolve, cuDSS, STRUMPACK, and GINKGO for the sparse linear solves.");
   }
 
   // choose hardware backend for the Ginkgo solver to run on.
@@ -1436,6 +1438,16 @@ void hiopOptionsNLP::ensure_consistence()
   }
 #endif
 
+  if(sol_sp == "cudss" && kkt_linsys != "auto" && kkt_linsys != "xycyd" && kkt_linsys != "xdycyd") {
+    if(is_user_defined("linear_solver_sparse")) {
+      log_printf(hovWarning,
+                 "The option 'linear_solver_sparse=cudss' supports only the symmetric 'xycyd' and 'xdycyd' KKT "
+                 "systems. Will use 'linear_solver_sparse=auto'.\n");
+    }
+    set_val("linear_solver_sparse", "auto");
+    sol_sp = "auto";
+  }
+
   if(kkt_linsys == "full") {
     if(sol_sp != "resolve" && sol_sp != "pardiso" && sol_sp != "strumpack" && sol_sp != "auto") {
       if(is_user_defined("linear_solver_sparse")) {
@@ -1482,6 +1494,47 @@ void hiopOptionsNLP::ensure_consistence()
     set_val("duals_init_linear_solver_sparse", "auto");
   }
 #endif  // HIOP_USE_RESOLVE
+
+#ifndef HIOP_USE_CUDSS
+  if(sol_sp == "cudss") {
+    if(is_user_defined("linear_solver_sparse")) {
+      log_printf(hovWarning,
+                 "The option 'linear_solver_sparse=cudss' is not valid because HiOp was built without cuDSS "
+                 "support. Will use 'linear_solver_sparse=auto'.\n");
+    }
+    set_val("linear_solver_sparse", "auto");
+    sol_sp = "auto";
+  }
+
+  if(GetString("duals_init_linear_solver_sparse") == "cudss") {
+    if(is_user_defined("duals_init_linear_solver_sparse")) {
+      log_printf(hovWarning,
+                 "The option 'duals_init_linear_solver_sparse=cudss' is not valid because HiOp was built without "
+                 "cuDSS support. Will use 'duals_init_linear_solver_sparse=auto'.\n");
+    }
+    set_val("duals_init_linear_solver_sparse", "auto");
+  }
+#endif  // HIOP_USE_CUDSS
+
+  if(GetString("compute_mode") == "cpu") {
+    if(sol_sp == "cudss") {
+      if(is_user_defined("linear_solver_sparse")) {
+        log_printf(hovWarning,
+                   "The option 'linear_solver_sparse=cudss' requires hybrid or GPU compute mode. Will use "
+                   "'linear_solver_sparse=auto'.\n");
+      }
+      set_val("linear_solver_sparse", "auto");
+      sol_sp = "auto";
+    }
+    if(GetString("duals_init_linear_solver_sparse") == "cudss") {
+      if(is_user_defined("duals_init_linear_solver_sparse")) {
+        log_printf(hovWarning,
+                   "The option 'duals_init_linear_solver_sparse=cudss' requires hybrid or GPU compute mode. Will "
+                   "use 'duals_init_linear_solver_sparse=auto'.\n");
+      }
+      set_val("duals_init_linear_solver_sparse", "auto");
+    }
+  }
 
 #ifndef HIOP_USE_CUDA
   if(sol_sp == "cusolver-chol") {

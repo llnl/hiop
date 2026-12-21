@@ -18,7 +18,7 @@ add_executable(NlpSparseEx4.exe NlpSparseEx4.cpp NlpSparseEx4Driver.cpp)
 target_link_libraries(NlpSparseEx4.exe HiOp::HiOp)
 
 if(HIOP_USE_RAJA)
-  if(HIOP_USE_GPU AND HIOP_USE_RESOLVE)
+  if(HIOP_USE_GPU AND (HIOP_USE_RESOLVE OR HIOP_USE_CUDSS))
     if(HIOP_USE_CUDA)
       set_source_files_properties(
         NlpSparseRajaEx2.cpp
@@ -57,6 +57,9 @@ add_test(NAME NlpSparse1_1 COMMAND ${RUNCMD} "$<TARGET_FILE:NlpSparseEx1.exe>" "
 add_test(NAME NlpSparse1_2 COMMAND ${RUNCMD} "$<TARGET_FILE:NlpSparseEx1.exe>" "500" "-fr" "-selfcheck")
 if(HIOP_USE_RESOLVE)
   add_test(NAME NlpSparse1_ReSolve COMMAND ${RUNCMD} "$<TARGET_FILE:NlpSparseEx1.exe>" "500" "-resolve" "-selfcheck")
+endif()
+if(HIOP_USE_CUDSS)
+  add_test(NAME NlpSparse1_cuDSS COMMAND ${RUNCMD} "$<TARGET_FILE:NlpSparseEx1.exe>" "500" "-cudss" "-selfcheck")
 endif()
 if(HIOP_USE_PARDISO)
   add_test(NAME NlpSparse1_4 COMMAND ${RUNCMD} "$<TARGET_FILE:NlpSparseEx1.exe>" "500" "-pardiso" "-selfcheck")
@@ -99,6 +102,9 @@ endif(HIOP_USE_GINKGO)
 
 if(HIOP_USE_RAJA AND HIOP_USE_GPU)
   if(HIOP_USE_CUDA)
+    if(HIOP_USE_CUDSS)
+      add_test(NAME NlpSparseRaja2_cuDSS COMMAND ${RUNCMD} "$<TARGET_FILE:NlpSparseRajaEx2.exe>" "500" "-selfcheck" "-cudss")
+    endif()
     if(HIOP_USE_RESOLVE)
       add_test(NAME NlpSparseRaja2_ReSolve_GLU COMMAND ${RUNCMD} "$<TARGET_FILE:NlpSparseRajaEx2.exe>" "500" "-inertiafree" "-selfcheck" "-resolve_cuda_glu")
       add_test(NAME NlpSparseRaja2_ReSolve_RF COMMAND ${RUNCMD} "$<TARGET_FILE:NlpSparseRajaEx2.exe>" "500" "-inertiafree" "-selfcheck" "-resolve_cuda_rf")
@@ -118,4 +124,3 @@ if(HIOP_BUILD_SHARED AND NOT HIOP_USE_GPU )
     add_test(NAME NlpSparseFinterface COMMAND ${RUNCMD} "$<TARGET_FILE:NlpSparseFEx1.exe>")
   endif()
 endif()
-
