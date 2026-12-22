@@ -2520,7 +2520,7 @@ class GPBoundComputationCommon:
           # Optional scaled kernel-product convexifications.
           # ----------------------------------------------------
           product_mode = os.environ.get("HIOP_MODE6_PRODUCTS", "off").strip().lower()
-          if product_mode not in ("off", "simple", "ratio_informed", "mccormick", "all"):
+          if product_mode not in ("off", "simple", "ratio_informed", "mccormick", "mccormick_ratio", "all"):
             raise ValueError(f"Unknown product mode: {product_mode}")
 
           product_start = len(cons)
@@ -2528,7 +2528,7 @@ class GPBoundComputationCommon:
           if product_mode != "off":
             use_simple = product_mode in ("simple", "all")
             use_ratio_informed = product_mode in ("ratio_informed", "all")
-
+            use_mccormick_ratio = product_mode in ("mccormick_ratio", "all")
             use_mccormick = product_mode in ("mccormick", "all")
             # Product-pair budget, independent of the ratio budget.
             max_product_pairs = max(0, int(os.environ.get("HIOP_MODE6_PRODUCT_MAX_PAIRS", str(ntrain))))
@@ -2583,6 +2583,10 @@ class GPBoundComputationCommon:
               if use_mccormick:
                 sir, pir = add_mccormick_sum_product_constraints(cons, zetavar[i], zetavar[r], scaled_lamvar[i], scaled_lamvar[r],
                                                                  float(zetaL[i]), float(zetaU[i]), float(zetaL[r]), float(zetaU[r]), sirL, sirU)
+
+              if use_mccormick_ratio:
+                add_mccormick_ratio_constraints(cons, zetavar[i], zetavar[r], scaled_lamvar[i], scaled_lamvar[r], float(deltaL[pair_index]), float(deltaU[pair_index]),
+                                                float(zetaL[i]), float(zetaU[i]), float(zetaL[r]), float(zetaU[r]), name=f"ratio_{i}_{r}", add_linear_ratio_rows=False)
 
         # Compare original and strengthened relaxations at root only.
         if (opt_mode == 6 and mode == 0 and product_start is not None and os.environ.get("HIOP_MODE6_PRODUCT_PROBE", "0") == "1"):
