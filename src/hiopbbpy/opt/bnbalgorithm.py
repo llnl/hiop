@@ -3984,7 +3984,33 @@ def prepare_mode6_variance_cut(bnb, l, u):
   seed = (42 if bnb.random_seed is None else int(bnb.random_seed))
   sampler = qmc.Sobol(d=len(l), scramble=True, seed=seed)
   Xs = qmc.scale(sampler.random_base2(m=m), l, u)
-  X = np.vstack([Xs, gp.training_x, np.atleast_2d(0.5 * (l + u)),])
+
+  # Initial sample pool.
+  pools = [Xs, gp.training_x, np.atleast_2d(0.5 * (l + u)),]
+
+  # Add all box vertices for moderate dimensions.
+  max_vertex_dim = int(os.environ.get("HIOP_MODE6_INNERHULL_VERTEX_DIM", "12"))
+
+  if len(l) <= max_vertex_dim:
+    from itertools import product
+    bits = np.asarray(list(product([0.0, 1.0], repeat=len(l))))
+    Xvertices = l + bits * (u - l)
+    pools.append(Xvertices)
+
+  # Obtain the usual BnB root feasible point BEFORE
+  # constructing or activating the sampled cut.
+  if os.environ.get("HIOP_MODE6_INNERHULL_ROOT_UB", "1") == "1":
+    _, root_U, root_x, _ = bnb.compute_acqf_bounds(l, u, skip_LB=True)
+
+    if root_x is not None:
+      root_x = np.asarray(root_x).ravel()
+
+      if (np.all(np.isfinite(root_x)) and np.isfinite(root_U) and np.all(root_x >= l) and np.all(root_x <= u)):
+        pools.append(np.atleast_2d(root_x))
+        print(f"MODE6_CUT_ROOT_SEED boit={bnb.BOit+1} U={float(root_U):.10e}", flush=True)
+
+  X = np.vstack(pools)
+  #X = np.vstack([Xs, gp.training_x, np.atleast_2d(0.5 * (l + u)),])
 
   valid = (np.all(np.isfinite(X), axis=1) & np.all(X >= l, axis=1) & np.all(X <= u, axis=1))
 
@@ -4335,14 +4361,12 @@ def stats_root_lcb_hull(bnb, root_info=None, sobol_log2=10, max_candidates=256):
       idx = np.sort(idx)[:max_candidates]
       parts.append(candidates[idx])
 
+      
     X = np.vstack(parts)
-
+   
+    
     # Only genuine spatial points within the root box are allowed.
-    valid = (
-      np.all(np.isfinite(X), axis=1)
-      & np.all(X >= l, axis=1)
-      & np.all(X <= u, axis=1)
-    )
+    valid = (np.all(np.isfinite(X), axis=1) & np.all(X >= l, axis=1) & np.all(X <= u, axis=1))
 
     X = np.unique(X[valid], axis=0)
     N = len(X)
