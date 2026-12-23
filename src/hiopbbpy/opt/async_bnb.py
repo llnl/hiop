@@ -824,6 +824,21 @@ def initialize_async_search(
 
   if partition is None:
     aq_L, aq_U, aq_U_x, diagnostics = algorithm.compute_acqf_bounds(l_init, u_init)
+
+    # cuts coming from randomized convex hulls
+    seed_x = getattr(algorithm.acqf, "_mode6_seed_x", None)
+    if seed_x is not None:
+      seed_x = np.asarray(seed_x, dtype=float).ravel()
+      if np.all(seed_x >= l_init) and np.all(seed_x <= u_init):
+        seed_U = float(np.asarray(algorithm.acqf.evaluate(np.atleast_2d(seed_x))).ravel()[0])
+        if np.isfinite(seed_U) and seed_U < aq_U:
+          aq_U = seed_U
+          aq_U_x = seed_x.copy()
+
+        if aq_L > aq_U + 1.e-7 * max(1.0, abs(aq_U)):
+          raise RuntimeError("Root lower bound contradicts sampled incumbent")
+
+    # create root
     root = BnBNode(l_init, u_init, aq_L, aq_U, aq_U_x=aq_U_x, metadata={"diagnostics" : diagnostics})
     store.initialize_root(root)
     print(f"\nInitial acquisition bounds: lower: {aq_L}   upper: {aq_U}")
@@ -978,9 +993,15 @@ def run_async_search(
       log.info(leaf_diagnostic(glb_leaf, "LLB    leaf:"))
       log.info(leaf_diagnostic(inc_leaf, "INCUMB leaf:"))
       
-      log.info("LLB    leaf conic relax\n" + " "*8 + glb_leaf.metadata["diagnostics"].replace("\n", "\n"+" "*8))
-      log.info("INCUMB leaf conic relax\n" + " "*8 + inc_leaf.metadata["diagnostics"].replace("\n", "\n"+" "*8))
+      #log.info("LLB    leaf conic relax\n" + " "*8 + glb_leaf.metadata["diagnostics"].replace("\n", "\n"+" "*8))
+      #log.info("INCUMB leaf conic relax\n" + " "*8 + inc_leaf.metadata["diagnostics"].replace("\n", "\n"+" "*8))
+      for prefix, leaf in (("LLB   ", glb_leaf), ("INCUMB", inc_leaf),):
+        diagnostics = leaf.metadata.get("diagnostics")
 
+        if diagnostics:
+          log.info(prefix + " leaf conic relax\n" + " "*8 + diagnostics.replace("\n", "\n" + " "*8))
+        else:
+          log.info(prefix + " leaf conic relax: " "diagnostics unavailable for this leaf")
   
   def make_brancher() -> Any:
     return brancher_type(algorithm.acqf, LUB=store.incumbent_value, epsilon_prune=algorithm.epsilon_prune,
@@ -1066,24 +1087,18 @@ def run_async_search(
   while True:
     made_progress = False
     incumbent_changed = False
+
     completed = evaluator.retrieve_results()
     for result in completed:
-      made_progress2, incumbent_changed2 = accept_completed_result(result, allow_retry=True)
+      made_progress2, incumbent_changed2 = accept_completed_result(result,
+                                                                   allow_retry=(algorithm.stop_reason != "worker_failure"))
       made_progress = made_progress2 or made_progress
       incumbent_changed = incumbent_changed2 or incumbent_changed
-      if algorithm.stop_reason == "worker_failure":
-        break
 
-    #if len(completed) > 0:
-    #  print(f"Evaluator retrieve_results: {len(completed)}  all results were processed.")
-      #print(f"BnB nodes/leaves in the partition: {store.counts()}")
-
-    #if incumbent_changed:
-    #  print(f"  Counts after : {store.counts()}")
-      
+    # Only terminate after consuming the entire retrieved batch.
     if algorithm.stop_reason == "worker_failure":
       break
-
+    
     #print(f"[0]Nodes in READY {len(store.ready_nodes())}  in INFLIGHT {len(store.inflight)}  leaves in partition {len(store.leaves)}")
 
     algorithm.LUB = store.incumbent_value
@@ -1098,8 +1113,7 @@ def run_async_search(
       #if not incumbent_changed: 
       while algorithm.num_branches >= algorithm.print_iter_next:
         algorithm.print_iter_next = print_get_next_target(algorithm.print_iter_next)
-    
-        
+
     if store.is_certified(algorithm.epsilon_gap, algorithm.epsilon_rel_gap):
       algorithm.certified = True
       algorithm.stop_reason = "optimality_gap"
@@ -1110,7 +1124,7 @@ def run_async_search(
     if time.time() - start_time >= algorithm.max_bnbtime:
       algorithm.stop_reason = "max_time"
       break
-
+    
     # Fill only a bounded speculative window.  The parent leaf remains in the
     # partition and retains its certified lower bound while this task runs.
     capacity = inflight_limit - len(store.inflight)
@@ -1147,9 +1161,7 @@ def run_async_search(
       # Every leaf is closed.  This should normally imply certification when
       # epsilon_node is no larger than the requested global tolerance.
       algorithm.stop_reason = "all_leaves_closed"
-      algorithm.certified = store.is_certified(
-          algorithm.epsilon_gap, algorithm.epsilon_rel_gap
-      )
+      algorithm.certified = store.is_certified(algorithm.epsilon_gap, algorithm.epsilon_rel_gap)
       break
 
     if not made_progress and store.inflight and poll_interval > 0.0:
@@ -1191,6 +1203,16 @@ def run_async_search(
   if store.is_certified(algorithm.epsilon_gap, algorithm.epsilon_rel_gap):
     algorithm.certified = True
 
+  cut_data = getattr(algorithm.acqf, "_mode6_variance_cut", None)
+
+  if cut_data is not None and not cut_data["certified"]:
+    heuristic_gap_met = bool(algorithm.certified)
+    algorithm.certified = False
+    if heuristic_gap_met:
+      algorithm.stop_reason = "heuristic_gap"
+    print(f"MODE6_HEURISTIC_BNB boit={algorithm.BOit+1} gap_met={int(heuristic_gap_met)} "
+          f"L_heuristic={algorithm.LLB:.10e} U_feasible={algorithm.LUB:.10e}", flush=True)    
+    
   best_leaf = store.incumbent_leaf()
   if best_leaf is None:
     # No feasible upper point was returned.  This is valid as an uncertified

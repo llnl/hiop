@@ -6,6 +6,7 @@ Authors:    Tucker Hartland <hartland1@llnl.gov>
 """
 
 import numpy as np
+from time import perf_counter
 from numpy.random import uniform
 from scipy.stats import qmc
 from scipy.optimize import minimize
@@ -16,10 +17,12 @@ from ..surrogate_modeling.krg import smt_theta_bounds
 from .acquisition import LCBacquisition, EIacquisition
 from ..problems.problem import Problem
 from ..utils.util import Evaluator, Logger
-from .bnbalgorithm import BnBAlgorithm, AffordableLCBTransfer
+from .bnbalgorithm import (BnBAlgorithm, AffordableLCBTransfer, select_cv_batch, stats_root_lcb_hull,
+                           prepare_mode6_variance_cut, certify_mode6_variance_cut)
 from .opt_utils import minimizer_wrapper
 from .optproblem import IpoptProb
 import os
+import json
 
 def _smt_option(options, name, default=None):
   try:
@@ -351,6 +354,19 @@ class BOAlgorithm(BOAlgorithmBase):
 
     self.opt_solver = opt_solver
 
+    # Diagnostic comparison of multistart and BnB LCB optimization
+    self.compare_bnb = options.get("compare_bnb", False)
+    self.bnb_compare_options = dict(options.get("bnb_compare_options", {}))
+    self.bnb_compare_hist = []
+    self.bnb_compare_callback = options.get("bnb_compare_callback")
+
+    if self.compare_bnb:
+      if self.opt_solver == "BnB" or self.acquisition_type != "LCB":
+        raise ValueError("BnB comparison requires multistart LCB optimization")
+
+      if self.prob.constraints:
+        raise ValueError("BnB comparison currently requires box constraints only")
+    
     # BnB batching 
     self.bnb_batch_method = options.get("bnb_batch_method", "kmeans")
     self.bnb_batch_options = dict(options.get("bnb_batch_options", {}))
@@ -359,15 +375,25 @@ class BOAlgorithm(BOAlgorithmBase):
     if (isinstance(self.bnb_batch_max_add, bool) or not isinstance(self.bnb_batch_max_add, (int, np.integer))
         or self.bnb_batch_max_add < 1 or self.bnb_batch_max_add > self.batch_size):
       raise ValueError("bnb_batch_max_add must be an integer and satisfy 1 <= bnb_batch_max_add <= batch_size")
-    
+
     if self.bnb_batch_method not in ("kmeans", "conditional_variance"):
       raise ValueError("Unknown bnb_batch_method")
 
-    if self.bnb_batch_method == "conditional_variance":
-      if self.opt_solver != "BnB" or self.acquisition_type != "LCB":
-        raise ValueError("Conditional-variance batching requires BnB and LCB")
-      self.batch_type = "BnB-CV"
-      self.logger.info(f"BnB-CV GP additions per iteration: at most {self.bnb_batch_max_add}")
+    self.use_cv = (self.bnb_batch_method == "conditional_variance")
+
+    if self.use_cv:
+      if self.acquisition_type != "LCB":
+        raise ValueError("Conditional-variance batching requires LCB")
+      self.batch_type = ("BnB-CV" if self.opt_solver == "BnB" else "MS-CV")
+
+      if self.opt_solver != "BnB":
+        if self.bnb_batch_options.get("delta") is None:
+          raise ValueError("MS-CV requires an explicit LCB tolerance delta")
+
+        if self.compare_bnb:
+          raise ValueError("MS-CV cannot be combined with compare_bnb")
+
+      self.logger.info(f"{self.batch_type} default GP batch_max_add additions per iteration: {self.bnb_batch_max_add}")
 
     # BnB default initializations 
     self.bnb_queue = None  # legacy; not a complete spatial partition
@@ -450,10 +476,71 @@ class BOAlgorithm(BOAlgorithmBase):
 
     self.logger.info(self.gpsurrogate.cov_cond_info())
 
-  # Method to find the best next sampling point via optimizing the acquisition function
-  def _find_best_point(self, x_train, y_train, x0 = None, BOit=0):
-    self.logger.info(f"Start finding the best sampling point:")
+  def _record_bnb_comparison(self, info):
+    self.bnb_compare_hist.append(info)
+    if self.bnb_compare_callback is not None:
+      self.bnb_compare_callback(info)
 
+  def _compare_lcb_with_bnb(self, acqf, x_ms, BOit, ms_time, ms_n_success):
+    x_ms = np.asarray(x_ms, dtype=float).reshape(-1)
+    lcb_ms = float(acqf.scalar_evaluate(x_ms))
+    bounds = np.asarray(self.gpsurrogate.xlimits, dtype=float)
+    lo, hi = bounds[:, 0], bounds[:, 1]
+    box_tol = 1.e-8 * np.maximum(1.0, hi - lo)
+
+    def feasible(x):
+      return bool(x.shape == lo.shape and np.all(np.isfinite(x))
+                  and np.all(x >= lo - box_tol) and np.all(x <= hi + box_tol))
+
+    info = {"iteration": BOit + 1, "ntrain": len(self.gpsurrogate.training_x),
+            "x_ms": x_ms.copy(), "lcb_ms": lcb_ms, "ms_time": ms_time,
+            "ms_n_success": ms_n_success, "ms_feasible": feasible(x_ms)}
+
+    # Independent BnB solve on the exact same acquisition function.
+    bnb_options = dict(self.bnb_compare_options)
+    bnb_options["bnb_warmstart"] = False
+    rng_state = np.random.get_state()
+    t0 = perf_counter()
+    try:
+      bnb = BnBAlgorithm(acqf, options=bnb_options, BOit=BOit)
+      bnb.initialize()
+      x_bnb = np.asarray(bnb.optimize(), dtype=float).reshape(-1)
+      lcb_bnb = float(acqf.scalar_evaluate(x_bnb))
+      lcb_lb = float(bnb.LLB)
+      info.update(x_bnb=x_bnb.copy(), lcb_bnb=lcb_bnb, lcb_lb=lcb_lb,
+                  bnb_lub=float(bnb.LUB),
+                  bnb_has_incumbent=bnb.leaf_partition.incumbent_x is not None,
+                  bnb_feasible=feasible(x_bnb), ms_bnb_gap=lcb_ms-lcb_bnb,
+                  ms_global_gap_ub=lcb_ms-lcb_lb, bnb_gap=bnb.final_gap,
+                  bnb_certified=bnb.certified, bnb_stop_reason=bnb.stop_reason,
+                  bnb_num_branches=bnb.num_branches, bnb_time=bnb.elapsed_bnb_time,
+                  bnb_walltime=perf_counter()-t0)
+    except Exception as exc:
+      # Preserve the failed attempt in the CSV, but do not hide the exception.
+      info.update(bnb_certified=False, bnb_stop_reason="exception",
+                  bnb_walltime=perf_counter()-t0,
+                  error=f"{type(exc).__name__}: {exc}")
+      self._record_bnb_comparison(info)
+      raise
+    finally:
+      np.random.set_state(rng_state)
+
+    self._record_bnb_comparison(info)
+    self.logger.scalars(f"LCB comparison: MS={lcb_ms:.10e} "
+                        f"BnB={lcb_bnb:.10e} LB={lcb_lb:.10e} "
+                        f"MS-BnB={info['ms_bnb_gap']:.6e} "
+                        f"MS-LB={info['ms_global_gap_ub']:.6e} "
+                        f"BnB gap={bnb.final_gap:.6e} "
+                        f"certified={bnb.certified} "
+                        f"status={bnb.stop_reason}")
+
+    self.logger.info(f"  Multistart solution: {x_ms}")
+    self.logger.info(f"  BnB solution:        {x_bnb}")    
+    
+  # Method to find the best next sampling point via optimizing the acquisition function
+  def _find_best_point(self, x_train, y_train, x0 = None, BOit=0, return_candidates=False):
+    self.logger.info(f"Start finding the best sampling point:")
+    ms_t0 = perf_counter()
     if self.acquisition_type == "LCB":
       acqf = LCBacquisition(self.gpsurrogate, beta=self.LCB_beta)
     elif self.acquisition_type == "EI":
@@ -496,26 +583,16 @@ class BOAlgorithm(BOAlgorithmBase):
     best_xopt = x_all[np.argmin(y_all)]
     y_min, y_max, y_mean = np.min(y_all), np.max(y_all), np.mean(y_all)
 
-    self.logger.scalars(
-        f"  Acquisition optimization finished with {len(y_all)} successes, {n_failures} failures"
-    )
-    self.logger.scalars(
-        f"  Acquisition values: min = {y_min:.4e}, mean = {y_mean:.4e}, max = {y_max:.4e}"
-    )
-    #else:
-    #  # Instantiate BnB with GP surrogate and BO callback
-    #  bnb = BnBAlgorithm(acqf, options=self.solver_options, BOit=BOit)
-    # 
-    #  # Initialize BnB (perhaps use old set of boxes if self.bnb_queue is not None)
-    #  bnb.initialize(queue=self.bnb_queue)
-    #  
-    #  # Run BnB optimization
-    #  best_xopt = bnb.optimize()
-    #  if self.bnb_warm_start:
-    #    # Update queue in order to warm-start BnB at next BO step
-    #    self.bnb_queue = bnb.queue
-    #  self.bnb_num_branch_hist.append(bnb.num_branches)
+    self.logger.scalars(f"  Acquisition optimization finished with {len(y_all)} successes, {n_failures} failures")
+    self.logger.scalars(f"  Acquisition values: min = {y_min:.4e}, mean = {y_mean:.4e}, max = {y_max:.4e}")
     self.logger.debug(f"Estimated optimal point x: {best_xopt}")
+    if self.compare_bnb:
+      self._compare_lcb_with_bnb(acqf, best_xopt, BOit,
+                                 perf_counter()-ms_t0, len(y_all))
+      self.logger.info(f"Comparison with BnB ended")
+
+    if return_candidates:
+      return best_xopt, np.asarray(x_all, dtype=float), acqf
 
     return best_xopt
   
@@ -541,17 +618,24 @@ class BOAlgorithm(BOAlgorithmBase):
 
   # Method to perform Bayesian optimization
   def optimize(self):
+    t_optimize_start = perf_counter()
+    self.timing_history = []
+    cum_obj_wall_s = 0.0
+    
     # x_train/y_train below denote only the active GP training set.
     x_train = np.array(self.xtrain, copy=True)
     y_train = np.array(self.ytrain, copy=True)
 
-    # Complete true-evaluation archive.
+    #self.bnb_compare_hist = []
     
+    # Complete true-evaluation archive.
     x_evaluated = np.array(x_train, copy=True)
     y_evaluated = np.array(y_train, copy=True)
     self.logger.iterations(f"Best objective from {np.size(x_train, 0)} initial samples: {np.min(y_train):.4e} ")
 
+    t_gp_init = perf_counter()
     self._train_surrogate(x_train, y_train, full_retrain=True)
+    init_gp_wall_s = perf_counter() - t_gp_init
 
     corr = str(_smt_option(self.gpsurrogate.surrogatesmt.options, "corr", "pow_exp")).lower()
     power = float(_smt_option(self.gpsurrogate.surrogatesmt.options, "pow_exp_power", 2.0))
@@ -582,11 +666,30 @@ class BOAlgorithm(BOAlgorithmBase):
     self.x_hist = []
     self.y_hist = []
     prev_best_y = best_constrained_train_y
-    self.bo_iteration_hist = []    
+    self.bo_iteration_hist = []
+
+    # timing
+    timing_best_f = float(best_constrained_train_y)
+    self.timing_init = {"n_init": int(len(y_train)), "init_gp_wall_s": init_gp_wall_s, "init_wall_s": perf_counter() - t_optimize_start,
+                        "f_best": timing_best_f if np.isfinite(timing_best_f) else None}
+    self.logger.info("BO_TIMING_INIT " + json.dumps(self.timing_init))
+    t_loop_start = perf_counter()
+    
     for i in range(self.bo_maxiter):
+      t_iter = perf_counter()
+      acq_wall_s = 0.0
+      batch_select_wall_s = 0.0
+      gp_virtual_wall_s = 0.0
+      gp_wall_s = 0.0
+      batch_info = None
+      cv_gp_add = None
+      bnb_stats = {"bnb_num_branches": None, "bnb_num_initial_boxes": None, "bnb_time": None, "bnb_gap": None, "bnb_stop_reason": None,
+                   "bnb_certified": None, "bnb_ntrain": None,}
+      
       self.logger.critical(f"*****************************")
       self.logger.critical(f"Iteration {i+1}/{self.bo_maxiter}")
 
+      
       bo_iteration_number = i + 1
       #
       # Diagnostics code
@@ -613,13 +716,61 @@ class BOAlgorithm(BOAlgorithmBase):
                             f"{sample_metrics['pairs_corr_ge_0p99']}")
 
       selected_point_metrics = []
-      q_batch = self.batch_size      
-      y_train_virtual = y_train.copy() # old training + batch_size num of virtual points
-      if self.opt_solver != "BnB":
+      q_batch = self.batch_size
+      y_train_virtual = y_train.copy()
+
+      if self.opt_solver != "BnB" and self.use_cv:
+        #
+        # MS-CV: one multistart LCB optimization, followed by greedy conditional variance batching.
+        #
+        t_acq = perf_counter()
+
+        best_xopt, candidates, acqf = self._find_best_point(x_train, y_train, BOit=i, return_candidates=True)
+        acq_wall_s += perf_counter() - t_acq
+
+        # Use all successful local optimization endpoints.
+        # The GP remains unchanged during batch construction.
+        t_batch_select = perf_counter()
+        selection_options = dict(self.bnb_batch_options)
+        selection_options.setdefault("is_feasible", self.prob.if_feasible)
+        selection_options.setdefault("exclude_points", x_evaluated)
+
+        x_new, batch_info = select_cv_batch(acqf, candidates, self.batch_size, **selection_options)
+        q_batch = len(x_new)
+
+        # The shared selector reevaluates the LCB and
+        # places the best candidate first.
+        best_xopt = x_new[0].copy()
+
+        batch_select_wall_s = (perf_counter() - t_batch_select)
+
+        self.logger.info(f"MS-CV batch: candidates={batch_info['candidate_count']} "
+                         f"pool={batch_info['pool_size']} "
+                         f"selected={q_batch}/{self.batch_size} "
+                         f"delta={batch_info['delta']:.6e}")
+        self.logger.info(f"  LCB values: {batch_info['lcb']}")
+        self.logger.info("  Conditional variances at selection: " f"{batch_info['conditional_variance']}")
+
+        if q_batch < self.batch_size:
+          self.logger.info("Small MS-CV batch: insufficient distinct candidates or remaining conditional variance.")
+
+        # Same SE clustering diagnostics as BnB-CV.
+        if corr == "pow_exp" and np.isclose(power, 2.0):
+          diagnostic_old_x = np.array(x_train, copy=True)
+
+          for point in x_new:
+            selected_point_metrics.append(_new_point_clustering_metrics(self.gpsurrogate, diagnostic_old_x, point))
+
+            diagnostic_old_x = np.vstack([diagnostic_old_x, point])
+
+      elif self.opt_solver != "BnB":
         for j in range(self.batch_size):
           # Get a new sample point
           self.logger.scalars(f"In batch {j+1}/{self.batch_size}")
+
+          t_acq = perf_counter()
           x_new = self._find_best_point(x_train, y_train_virtual, BOit=i)
+          acq_wall_s += perf_counter() - t_acq
 
           #selected_point_metrics.append(_new_point_clustering_metrics(self.gpsurrogate, x_train, x_new))
           
@@ -634,13 +785,20 @@ class BOAlgorithm(BOAlgorithmBase):
 
             # Update training set with the virtual point
             y_train_virtual = np.vstack([y_train_virtual, y_virtual])
+            
+            t_gp = perf_counter()
             self._train_surrogate(x_train, y_train_virtual, full_retrain=False)
+            gp_virtual_wall_s += perf_counter() - t_gp
 
           mean_val = self.gpsurrogate.mean(np.array([x_new])).item()
           sd_val = np.sqrt(self.gpsurrogate.variance(np.array([x_new])).item())
           self.logger.scalars(f"  (mu, sigma) at new sample x: {mean_val}, {sd_val} ")
       else:
+        #
         # BnB execution path here
+        #
+        t_acq = perf_counter()
+        
         if self.acquisition_type == "LCB":
           acqf = LCBacquisition(self.gpsurrogate, beta=self.LCB_beta)
         elif self.acquisition_type == "EI":
@@ -651,25 +809,134 @@ class BOAlgorithm(BOAlgorithmBase):
         bnb_options = dict(self.solver_options)
         bnb_options["collect_batch_candidates"] = (self.bnb_batch_method == "conditional_variance")
         bnb = BnBAlgorithm(acqf, options=bnb_options, BOit=i)        
-     
-        # Initialize BnB (perhaps use old set of boxes if self.bnb_queue is not None)
-        #bnb.initialize(partition=self.bnb_partition, transfer_lower_bound=self.bnb_lower_bound_transfer)
+
+        # inner hull instrumentation 
+        cut_mode = os.environ.get("HIOP_MODE6_INNERHULL_RUN", "off").strip().lower()
+        if cut_mode not in ("off", "sample", "cert"):
+          raise ValueError("Unknown inner-hull run mode")
+        cut_data = None
+        if cut_mode != "off":
+          if not isinstance(acqf, LCBacquisition):
+            raise RuntimeError("LCB acquisition required")
+          if bnb.opt_mode != 6:
+            raise RuntimeError("Mode 6 required")
+          if bnb.restart or self.bnb_partition is not None:
+            raise RuntimeError("Disable BnB warmstarting for this experiment")
+          l = np.asarray(self.gpsurrogate.xlimits[:, 0])
+          u = np.asarray(self.gpsurrogate.xlimits[:, 1])
+          cut_data = prepare_mode6_variance_cut(bnb, l, u)
+          if cut_mode == "cert":
+            cut_data = certify_mode6_variance_cut(bnb, l, u, cut_data)
+          # Shared, read-only data for the root and workers.
+          acqf._mode6_variance_cut = cut_data
+          # Also exploit the best sampled LCB point.
+          acqf._mode6_seed_x = cut_data["x_sample"]
+
+          print(f"MODE6_CUT_SETUP boit={i+1} mode={cut_mode} certified={int(cut_data['certified'])} "
+                f"tau={cut_data['tau']:.10e} rhs_sample={cut_data['rhs_sample']:.10e} "
+                f"rhs={cut_data['rhs']:.10e} delta_eff="
+                f"{cut_data['rhs_sample']-cut_data['rhs']:.10e} "
+                f"L_KN_2_pre={cut_data['L_KN_2_pre']:.10e} "
+                f"D_V={cut_data['rhs']-acqf.beta**2/(4*cut_data['tau']):.10e} "
+                f"U_sample={cut_data['U_sample']:.10e} nsample={cut_data['nsample']} "
+                f"sample_time={cut_data['sample_time']:.6f} "
+                f"cert_time={cut_data.get('cert_time', 0.0):.6f}", flush=True)
+        
+        # Initialize/warm-start BnB
         restart_transfer = self.bnb_lower_bound_transfer
 
         if self.bnb_affordable_lcb_transfer:
           restart_transfer = self._bnb_affordable_transfer
-
           # AffordableTransfer from the paper: callback describes exactly one GP update.
           self._bnb_affordable_transfer = None
 
         bnb.initialize(partition=self.bnb_partition, transfer_lower_bound=restart_transfer)
-        # Run BnB optimization
+        n_initial_boxes = len(bnb.leaf_partition.leaves)
+        # Preserve the root relaxation bound before BnB modifies LLB.
+        root_info = None
+
+        if bnb.diagnostics and isinstance(acqf, LCBacquisition):
+          if self.bnb_partition is None:
+            root_info = (float(bnb.LLB), getattr(bnb, "_last_lcb_bound_mode", None),)
+
+        #
+        # Run BnB optimization normally.
+        #
         best_xopt = bnb.optimize()
+        acq_wall_s += perf_counter() - t_acq
+
+        #
+        # potentially re-run BnB -- diagnostics only
+        #
+        main_wall_s = perf_counter() - t_acq
+
+        if cut_data is not None:
+          print(f"MODE6_CUT_RUN boit={i+1} mode={cut_mode} L={bnb.LLB:.10e} U={bnb.LUB:.10e} "
+                f"gap={bnb.final_gap:.10e} nodes={bnb.num_branches} certified={int(bnb.certified)} "
+                f"stop={bnb.stop_reason} bnb_time={bnb.elapsed_bnb_time:.6f} "
+                f"total_time={main_wall_s:.6f}", flush=True)
+
+          if os.environ.get("HIOP_MODE6_INNERHULL_REFERENCE", "0") == "1":
+            t_ref = perf_counter()
+            # Same frozen GP, but no variance cut.
+            ref_acqf = LCBacquisition(self.gpsurrogate, beta=acqf.beta)
+
+            # Give both methods the same sampled incumbent.
+            ref_acqf._mode6_seed_x = (cut_data["x_sample"].copy())
+            ref_options = dict(bnb_options)
+            ref_options.update(bnb_warmstart=False, diagnostics=False, save_data=False, node_evaluator=bnb.node_evaluator,
+                               max_iter=int(os.environ.get("HIOP_MODE6_INNERHULL_REF_MAXITER", str(bnb.max_bnbiter))))
+
+            ref = BnBAlgorithm(ref_acqf, options=ref_options, BOit=i)
+            ref.initialize()
+            ref.optimize()
+
+            ref_wall_s = perf_counter() - t_ref
+            observed_loss = bnb.LUB - ref.LUB
+            loss_lb = max(0.0, bnb.LUB - ref.LUB)
+            loss_ub = bnb.LUB - ref.LLB
+
+            print(f"MODE6_CUT_COMPARE "
+                  f"boit={i+1} "
+                  f"mode={cut_mode} "
+                  f"U_cut={bnb.LUB:.10e} "
+                  f"L_cut={bnb.LLB:.10e} "
+                  f"U_ref={ref.LUB:.10e} "
+                  f"L_ref={ref.LLB:.10e} "
+                  f"observed_loss={observed_loss:.10e} "
+                  f"loss_lb={loss_lb:.10e} "
+                  f"loss_ub={loss_ub:.10e} "
+                  f"nodes_cut={bnb.num_branches} "
+                  f"nodes_ref={ref.num_branches} "
+                  f"time_cut={main_wall_s:.6f} "
+                  f"time_ref={ref_wall_s:.6f} "
+                  f"speedup={ref_wall_s/main_wall_s:.6f} "
+                  f"cert_ref={int(ref.certified)} "
+                  f"stop_cut={bnb.stop_reason} "
+                  f"stop_ref={ref.stop_reason}", flush=True)        
+        
+        
+        # Root-level kernel convexification diagnostics.
+        # Run before the GP is modified or retrained.
+        if bnb.diagnostics and isinstance(acqf, LCBacquisition) and cut_data is None:
+          print(stats_root_lcb_hull(bnb, root_info=root_info,
+                                    sobol_log2=int(os.environ.get("HIOP_DIAG_HULL_LOG2", "10")),
+                                    max_candidates=int(os.environ.get("HIOP_DIAG_HULL_CANDIDATES", "256"))),
+                flush=True)
+        
+        bnb_stats.update(bnb_num_branches=int(bnb.num_branches),
+                         bnb_num_initial_boxes=int(n_initial_boxes),
+                         bnb_time=float(bnb.elapsed_bnb_time),
+                         bnb_gap=float(bnb.final_gap),
+                         bnb_stop_reason=str(bnb.stop_reason),
+                         bnb_certified=bool(bnb.certified),
+                         bnb_ntrain=int(x_train.shape[0]))
+
         self.logger.info(f"BnB nodes explored: {bnb.num_branches}")
         self.logger.info(f"size of BnB queue = {len(bnb.queue)}")
         self.logger.info(f"optimal point = {best_xopt}")
 
-        self.bo_stop_tol = 0.01
+        self.bo_stop_tol = float(os.environ.get("HIOP_BO_STOP_TOL", "0.01"))
         # BO stopping criterion based on remaining LCB improvement potential and small exploration term
 
         if self.acquisition_type == "LCB" and self.bo_stop_tol > 0.0:
@@ -704,11 +971,19 @@ class BOAlgorithm(BOAlgorithmBase):
 
             if (incumbent_gap <= self.bo_stop_tol and global_lcb_gap <= self.bo_stop_tol):
               self.logger.critical(f"BO stopping: LCB converged: incumbent LCB gap={incumbent_gap:.3e} | "
-                  f"gap at LCB best {global_lcb_gap:.3e}. tol={self.bo_stop_tol:.3e}")
-              break            
+                                   f"gap at LCB best {global_lcb_gap:.3e}. tol={self.bo_stop_tol:.3e}")
+              self.logger.info("BO_TIMING_STOP " + json.dumps({"iteration": int(i + 1), "reason": "lcb_converged",
+                                                               "n_obj_evals": 0, "acq_wall_s": acq_wall_s,
+                                                               "iter_wall_s": perf_counter() - t_iter,
+                                                               "cum_wall_s": (perf_counter() - t_loop_start)}))
+              break
 
-        
-        if self.bnb_batch_method == "conditional_variance":
+        t_batch_select = perf_counter()
+        if cut_data is not None and not cut_data["certified"]:
+          if self.batch_size != 1:
+            raise RuntimeError("Use batch size 1 for sampled-cut experiments")
+          x_new = np.atleast_2d(best_xopt)
+        elif self.bnb_batch_method == "conditional_variance":        
           selection_options = dict(self.bnb_batch_options)
           selection_options.setdefault("is_feasible", self.prob.if_feasible)
 
@@ -748,6 +1023,7 @@ class BOAlgorithm(BOAlgorithmBase):
           x_new = node_pts[chosen]
 
         q_batch = len(x_new)
+        batch_select_wall_s = perf_counter() - t_batch_select
         x_eval = np.asarray(x_new, dtype=float)
 
         if corr == "pow_exp" and np.isclose(power, 2.0):
@@ -767,15 +1043,31 @@ class BOAlgorithm(BOAlgorithmBase):
       ####################################################################
       # True / black-box evaluations: evaluate the complete BO batch.
       ###################################################################
-      if self.opt_solver == "BnB":
+      if self.opt_solver == "BnB" or self.use_cv:
+        # BnB and MS-CV have not appended new points
+        # to the active GP training set.
         x_eval = np.asarray(x_new, dtype=float)
       else:
-        # Existing non-BnB code has already appended the selected points
-        # to x_train while constructing the virtual batch.
+        # Kriging-believer multistart has already appended
+        # the selected points to x_train.
         x_eval = np.asarray(x_train[-q_batch:], dtype=float)
 
+
+      #
       # evaluate true function for all batch candidates
+      #
+      t_obj_start = perf_counter()
       y_new = np.asarray(self.obj_evaluator.run(self.prob.evaluate, x_eval))
+      t_obj_end = perf_counter()
+
+      obj_wall_s = t_obj_end - t_obj_start
+      cum_obj_wall_s += obj_wall_s
+      n_obj_evals = int(x_eval.shape[0])
+
+      # Time-to-target quantities, excluding initialization and GP retraining
+      cum_wall_at_eval_s = t_obj_end - t_loop_start
+      cum_overhead_at_eval_s = cum_wall_at_eval_s - cum_obj_wall_s
+      pre_eval_wall_s = t_obj_start - t_iter
 
       # Every expensive evaluation is retained
       x_evaluated = np.vstack([x_evaluated, x_eval])
@@ -798,7 +1090,7 @@ class BOAlgorithm(BOAlgorithmBase):
       # If a batch point improves the best known true function, it will be added to
       # the GP (even when bnb_batch_max_add == 1)
       ###############################################################################
-      if (self.opt_solver == "BnB" and self.bnb_batch_method == "conditional_variance"):
+      if self.use_cv:
         n_gp_add = min(self.bnb_batch_max_add, q_batch)
 
         # assimilate first n_gp_add, and maybe one batch point that improves true function 
@@ -815,14 +1107,14 @@ class BOAlgorithm(BOAlgorithmBase):
           if f_inc < prev_best_y:
             if j_inc >= n_gp_add:
               gp_idx = np.append(gp_idx, j_inc)
-              self.logger.info(f"BnB-CV: new incumbent found in batch at idx {j_inc}: adding it to GP")
+              self.logger.info(f"{self.batch_type}: new incumbent found in batch at idx {j_inc}: adding it to GP")
           else:
             j_inc = -1 #invalidate idx since no global improvement
         # some output info
-        if 'batch_info' in locals():
+        if batch_info is not None:
           cv = np.asarray(batch_info["conditional_variance"], dtype=float)
           lcb_vals = np.asarray(batch_info["lcb"], dtype=float,)
-          self.logger.info("BnB-CV conditional variance:")
+          self.logger.info(f"{self.batch_type} conditional variance:")
           for j in range(q_batch):
             suffix = "GP" if j < n_gp_add else "eval-only"
             if j==j_inc: suffix = "GP (new incumb)"
@@ -831,11 +1123,12 @@ class BOAlgorithm(BOAlgorithmBase):
         
         x_gp_add = x_eval[gp_idx]
         y_gp_add = y_new[gp_idx]
+        cv_gp_add = int(gp_idx.size)
 
         x_train = np.vstack([x_train, x_gp_add,])
         y_train = np.vstack([y_train, y_gp_add,])
 
-        self.logger.info(f"BnB-CV GP assimilation: {gp_idx.size}/{q_batch} evaluated points")
+        self.logger.info(f"{self.batch_type} GP assimilation: {gp_idx.size}/{q_batch} evaluated points")
 
         #if 'batch_info' in locals():
         #  self.logger.info(f"  assimilated conditional variances: {batch_info['conditional_variance'][:n_gp_add]}")
@@ -860,9 +1153,12 @@ class BOAlgorithm(BOAlgorithmBase):
         except (TypeError, ValueError, RuntimeError, FloatingPointError) as error:
           self.logger.info(f"Affordable LCB transfer unavailable; bounds will be recomputed: {error}")
 
+      t_gp = perf_counter()
       self._train_surrogate(x_train, y_train, full_retrain=full_retrain,
                             preserve_covariance_hyperparameters=(next_transfer is not None),
                             preserve_prior_mean=False)
+      gp_wall_s = perf_counter() - t_gp
+      
       theta_physical = self.gpsurrogate.get_physical_theta()
       beta_physical = self.gpsurrogate.get_physical_beta()
       self.logger.info(f"Physical theta: {theta_physical}")
@@ -905,19 +1201,57 @@ class BOAlgorithm(BOAlgorithmBase):
       for j in range(q_batch):
         self.logger.debug(f"  {y_new[j]}")
 
-      #for j, point_metrics in enumerate(selected_point_metrics):
-      #  self.logger.scalars(f"Selected-point clustering at end of BO iteration {bo_iteration_number}, batch point {j+1}: ")
-      #  self.logger.scalars(f"  domain_nn(Euclidean dist)="
-      #                      f"{point_metrics['domain_nn']:.6e}, "
-      #                      f"smt_nn(distance in SMT coordinates)="
-      #                      f"{point_metrics['smt_nn']:.6e}, "
-      #                      f"kernel_nn(theta-weighted distances)="
-      #                      f"{point_metrics['kernel_nn']:.6e}, "
-      #                      f"kernel_corr_to_nearest="
-      #                      f"{point_metrics['kernel_corr_to_nearest']:.6e}, "
-      #                      f"nearest_old_index="
-      #                      f"{point_metrics['nearest_old_index']}")
+      # Maintain a full-precision feasible incumbent for benchmarking, independent of GP
+      valid = (np.asarray(feas_new, dtype=bool).reshape(-1) & np.isfinite(y_new).reshape(-1))
 
+      if np.any(valid):
+          f_batch_best = float(np.min(y_new[valid]))
+          timing_best_f = min(timing_best_f, f_batch_best)
+      else:
+          f_batch_best = None
+
+      t_iter_end = perf_counter()
+
+      iter_wall_s = t_iter_end - t_iter
+      overhead_wall_s = iter_wall_s - obj_wall_s
+      cum_wall_s = t_iter_end - t_loop_start
+
+      timing = {"iteration": int(i + 1),
+                # Evaluation counts
+                "n_obj_evals": n_obj_evals, "cum_obj_evals": int(len(y_evaluated)),
+                "cum_bo_evals": int(len(y_evaluated) - self.init_ntrain),
+                "ntrain": int(x_train.shape[0]),
+                # Individual timings
+                "acq_wall_s": acq_wall_s, "batch_select_wall_s": batch_select_wall_s, "gp_virtual_wall_s": gp_virtual_wall_s,
+                "gp_wall_s": gp_wall_s, "obj_wall_s": obj_wall_s, "pre_eval_wall_s": pre_eval_wall_s,
+                "post_eval_wall_s": t_iter_end - t_obj_end, "iter_wall_s": iter_wall_s, "overhead_wall_s": overhead_wall_s,
+                # Cumulative timings at end of iteration
+                "cum_wall_s": cum_wall_s, "cum_obj_wall_s": cum_obj_wall_s, "cum_overhead_s": cum_wall_s - cum_obj_wall_s,
+                # Cumulative timings at evaluation completion
+                "cum_wall_at_eval_s": cum_wall_at_eval_s, "cum_overhead_at_eval_s": cum_overhead_at_eval_s,
+                # Objective values at full precision
+                "f_batch_best": f_batch_best,
+                "f_best": (timing_best_f if np.isfinite(timing_best_f) else None),
+                #other
+                "full_retrain": bool(full_retrain)}
+
+      timing.update(bnb_stats)
+      timing.update({"cv_raw_candidates": (int(batch_info["raw_candidate_count"]) if batch_info is not None else None),
+                     "cv_candidates": (int(batch_info["candidate_count"]) if batch_info is not None else None),
+                     "cv_near_optimal_candidates": (int(batch_info["near_optimal_count"]) if batch_info is not None else None),
+                     "cv_pool_size": (int(batch_info["pool_size"]) if batch_info is not None else None),
+                     "cv_batch_requested": (int(self.batch_size) if batch_info is not None else None),
+                     "cv_batch_selected": (int(q_batch) if batch_info is not None else None),
+                     "cv_gp_add": cv_gp_add,
+                     "cv_delta": (float(batch_info["delta"]) if batch_info is not None else None),
+                     "cv_incumbent_lcb": (float(batch_info["incumbent_lcb"]) if batch_info is not None else None),
+                     "cv_mean_conditional_variance": (float(np.mean(batch_info["conditional_variance"])) if batch_info is not None else None),
+                     "cv_mean_additional_conditional_variance": (float(np.mean(batch_info["conditional_variance"][1:])) if batch_info is not None and q_batch > 1 else None)})
+      self.timing_history.append(timing)
+
+      
+      self.logger.info("BO_TIMING " + json.dumps(timing))
+      # end of BO loop 
       prev_best_y = curr_best_y
 
     # active GP points

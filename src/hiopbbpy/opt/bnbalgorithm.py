@@ -10,6 +10,7 @@ from .bnb_utils import *
 from .opt_utils import minimizer_wrapper, fit_common_se_point_from_ratios
 from .async_bnb import BnBNode, BranchResult, RestartResult, CloseReason, LeafState, initialize_async_search, run_async_search
 from itertools import count
+import os
 
 from scipy.spatial import cKDTree
 
@@ -29,10 +30,14 @@ class _BatchKrigingCovariance:
   Covariances are divided by sigma2 internally. The GP is not refitted.
   """
 
-  def __init__(self, bnb, X):
-    sm = bnb.gpsurrogate.surrogatesmt
+  def __init__(self, gpsurrogate, X):
+    sm = gpsurrogate.surrogatesmt
+
+    X = np.atleast_2d(np.asarray(X, dtype=float))
+
     if sm.options["poly"] != "constant":
       raise NotImplementedError("Batch covariance requires poly='constant'")
+
     if not getattr(sm, "is_continuous", True):
       raise NotImplementedError("Continuous inputs are required")
     if "is_ri" in sm.options and sm.options["is_ri"]:
@@ -42,29 +47,60 @@ class _BatchKrigingCovariance:
     scale = np.asarray(par["sigma2"], dtype=float).reshape(-1)
     if (scale.size != 1 or not np.isfinite(scale[0]) or scale[0] <= 0.0):
       raise ValueError("A positive scalar SMT process variance is required")
-
     self.sigma2 = float(scale[0])
-    self.kind = bnb.kernel_spec
-    self.power = getattr(bnb, "p", 1.0)
-    self.theta = np.broadcast_to(np.asarray(bnb.theta, dtype=float).reshape(-1), (X.shape[1],))
-    self.Z = (X - bnb.X_offset) / bnb.X_scale
+
+    # Kernel description directly from the fitted SMT GP.
+    corr = str(sm.options["corr"]).lower()
+    self.power = 1.0
+    if corr == "pow_exp":
+      self.kind = "pow_exp"
+      self.power = (float(sm.options["pow_exp_power"]) if "pow_exp_power" in sm.options else 2.0)
+    elif corr == "squar_exp":
+      self.kind = "pow_exp"
+      self.power = 2.0
+    elif corr in ("abs_exp", "matern12"):
+      self.kind = "pow_exp"
+      self.power = 1.0
+    elif corr in ("matern32", "matern52"):
+      self.kind = corr
+    else:
+      raise NotImplementedError(f"Unsupported kernel for CV batching: {corr}")
+
+    theta = getattr(sm, "optimal_theta", None)
+
+    if theta is None:
+      theta = sm.corr.theta
+
+    self.theta = np.broadcast_to(np.asarray(theta, dtype=float).reshape(-1), (X.shape[1],))
+
+    # SMT-standardized coordinates.
+    offset = np.asarray(sm.X_offset, dtype=float)
+    scale_x = np.asarray(sm.X_scale, dtype=float)
+    self.Z = (X - offset) / scale_x
+    Xtrain = np.asarray(gpsurrogate.training_x, dtype=float)
+    Xc = (Xtrain - offset) / scale_x
 
     # W[:, i] = C^{-1} k(Xtrain, X[i]).
-    self.W = linalg.solve_triangular(par["C"], self.kernel(bnb.Xc, self.Z), lower=True)
+    self.W = linalg.solve_triangular(par["C"], self.kernel(Xc, self.Z), lower=True)
 
-    # Constant-trend correction, matching SMT's variance formula.
+    # Constant-trend correction.
     self.H = linalg.solve_triangular(par["G"].T, par["Ft"].T @ self.W - np.ones((1, len(X))), lower=True)
 
     self.diag = 1.0 - np.sum(self.W**2, axis=0) + np.sum(self.H**2, axis=0)
+
     self.roundoff = 1.e-9 * max(1.0, float(np.max(np.abs(self.diag))))
+
     if (not np.all(np.isfinite(self.diag)) or np.min(self.diag) < -self.roundoff):
       raise FloatingPointError("Invalid posterior covariance diagonal")
+
     self.diag = np.maximum(self.diag, 0.0)
 
-    # Detect kernel, scaling, or SMT API mismatches.
+    # Verify consistency with SMT predictive variances.
     ii = np.unique(np.linspace(0, len(X) - 1, min(16, len(X)), dtype=int))
-    reference = np.asarray(bnb.gpsurrogate.variance(X[ii])).reshape(-1)
-    if not np.allclose(self.sigma2 * self.diag[ii], reference, rtol=1.e-6, atol=1.e-10 * self.sigma2,):
+
+    reference = np.asarray(gpsurrogate.variance(X[ii])).reshape(-1)
+
+    if not np.allclose(self.sigma2 * self.diag[ii], reference, rtol=1.e-6, atol=1.e-10 * self.sigma2):
       raise RuntimeError("Batch covariance does not match SMT variances")
 
   def kernel(self, A, B):
@@ -133,7 +169,148 @@ def _greedy_condvar(cov, q, noise_variance=0.0, variance_rtol=1.e-10):
       
       
   return np.asarray(selected, dtype=int), np.asarray(selected_var)
-  
+
+def select_cv_batch(acqf, X, q, *, lower_bound=None, incumbent_first=False, delta=None,
+                      noise_variance=0.0, duplicate_tol=1.e-8, variance_rtol=1.e-10,
+                      exclude_training=True, is_feasible=None, exclude_points=None,
+                      require_full=False):
+  """Select an LCB-CV batch from a finite candidate set.
+
+  For BnB, incumbent_first=True preserves the BnB incumbent.
+  For multistart, the best feasible candidate is determined
+  by reevaluating the LCB over the candidate set.
+
+  lower_bound is optional. Without it, no global acquisition
+  suboptimality certificate is reported.
+  """
+
+  if not isinstance(acqf, LCBacquisition):
+    raise TypeError("Conditional-variance batching requires LCB")
+  if (isinstance(q, bool) or not isinstance(q, (int, np.integer)) or q < 1):
+    raise ValueError("q must be a positive integer")
+  if any(not np.isfinite(v) or v < 0.0 for v in (noise_variance, duplicate_tol, variance_rtol)):
+    raise ValueError("Noise and tolerances must be nonnegative")
+
+  gpsurrogate = acqf.gpsurrogate
+  X = np.atleast_2d(np.asarray(X, dtype=float))
+  raw_candidate_count = len(X)
+  bounds = np.asarray(gpsurrogate.xlimits, dtype=float)
+  lo, hi = bounds[:, 0], bounds[:, 1]
+
+  if len(X) == 0 or X.shape[1] != len(lo):
+    raise ValueError("Invalid candidate array")
+
+  # Remove exact duplicates, preserving input order.
+  _, ii = np.unique(X, axis=0, return_index=True)
+  X = X[np.sort(ii)]
+
+  # Remove invalid or out-of-bounds candidates.
+  valid = np.all(np.isfinite(X) & (X >= lo) & (X <= hi), axis=1)
+
+  if incumbent_first and not valid[0]:
+    raise RuntimeError("Invalid BnB incumbent")
+
+  X = X[valid]
+
+  if len(X) == 0:
+    raise RuntimeError("No valid CV candidates")
+
+  # Reevaluate the LCB using the current GP.
+  # Chunk predictions to limit temporary storage.
+  values = np.concatenate([np.asarray(acqf.evaluate(X[k:k+512]), dtype=float).reshape(-1)
+                           for k in range(0, len(X), 512)])
+  eligible = np.isfinite(values)
+  if is_feasible is not None:
+    feasible = np.asarray(is_feasible(X), dtype=bool).reshape(-1)
+    if feasible.size != len(X):
+      raise ValueError("is_feasible must return one Boolean per point")
+    eligible &= feasible
+
+  if not np.any(eligible):
+    raise RuntimeError("No feasible finite CV candidates")
+
+  # Identify the acquisition incumbent.
+  if incumbent_first:
+    incumbent = 0
+    if not eligible[incumbent]:
+      raise RuntimeError("Invalid or infeasible BnB incumbent")
+  else:
+    incumbent = int(np.argmin(np.where(eligible, values, np.inf)))
+
+  U = float(values[incumbent])
+  L = (np.nan if lower_bound is None else float(lower_bound))
+
+  if delta is None:
+    if not np.isfinite(L) or L > U:
+      raise ValueError("Set delta explicitly; no consistent finite BnB gap")
+    delta = U - L
+
+  delta = float(delta)
+
+  if not np.isfinite(delta) or delta < 0.0:
+    raise ValueError("delta must be finite and nonnegative")
+
+  # Section 4.1: near-optimal LCB candidate pool.
+  keep = eligible & (values <= U + delta)
+  near_optimal_count = int(np.count_nonzero(keep))
+  # Domain-normalized coordinates for duplicate checks.
+  width = np.where(hi > lo, hi - lo, 1.0)
+  Xunit = (X - lo) / width
+
+  # Optionally exclude previously evaluated points.
+  if exclude_training:
+    old = np.asarray(gpsurrogate.training_x, dtype=float)
+    if exclude_points is not None:
+      extra = np.atleast_2d(np.asarray(exclude_points, dtype=float))
+      if extra.shape[1] != X.shape[1]:
+        raise ValueError("exclude_points has incompatible dimension")
+      old = np.vstack([old, extra])
+    distance, _ = cKDTree((old - lo) / width).query(Xunit, p=np.inf)
+
+    keep &= distance > duplicate_tol
+
+    # Preserve the incumbent, as in existing BnB-CV.
+    keep[incumbent] = True
+
+  # Prefer the incumbent, then order by increasing LCB.
+  order = np.flatnonzero(keep)
+  order = order[np.argsort(values[order], kind="stable")]
+  order = np.r_[incumbent, order[order != incumbent]]
+
+  # Remove near-duplicates, retaining the candidate
+  # with the better LCB (or the incumbent).
+  tree = cKDTree(Xunit[order])
+
+  blocked = np.zeros(len(order), dtype=bool)
+  unique = []
+
+  for i in range(len(order)):
+    if not blocked[i]:
+      unique.append(int(order[i]))
+      neighbors = tree.query_ball_point(Xunit[order[i]], duplicate_tol, p=np.inf)
+      blocked[neighbors] = True
+
+  pool = np.asarray(unique, dtype=int)
+
+  # Greedy conditional posterior variance selection.
+  cov = _BatchKrigingCovariance(gpsurrogate, X[pool])
+  selected, conditional_var = _greedy_condvar(cov, q, noise_variance, variance_rtol)
+  chosen = pool[selected]
+  if require_full and len(chosen) < q:
+    raise RuntimeError(f"Only {len(chosen)} nonredundant points "
+                       f"for requested q={q}; increase delta")
+
+  # No global suboptimality certificate for multistart.
+  bounds_valid = (np.isfinite(L) and L <= np.min(values[np.isfinite(values)]))
+  info = dict(raw_candidate_count=raw_candidate_count, candidate_count=len(X),
+              near_optimal_count=near_optimal_count, pool_size=len(pool),
+              requested=q, returned=len(chosen), delta=delta, incumbent_lcb=U,
+              lower_bound=L, incumbent_in_batch=bool(incumbent in chosen),
+              lcb=values[chosen].copy(), conditional_variance=conditional_var,
+              lcb_suboptimality_bound=(values[chosen] - L if bounds_valid else np.full(len(chosen), np.nan)))
+
+  return X[chosen].copy(), info
+
 def dist_to_corner(l, u, x):
   box = np.array([l, u])
   return np.linalg.norm(np.min(np.abs(box - x), axis=0))
@@ -607,6 +784,119 @@ def add_ratio_constraints(cons, ki, kr, lir_min, lir_max):
         if coef > 0.0:
             cons.append(kr >= coef * ki)
 
+def add_mccormick_tanh_constraints(
+    cons, ki, kr, lam_i, lam_r, lir_min, lir_max,
+    ki_min, ki_max, kr_min, kr_max,
+):
+    """
+    Add four linear McCormick-tanh inequalities for
+
+        d = lam_i - lam_r
+        a = (ki + kr) / 2
+        b = ki - kr
+
+        b = a * F(d),  F(d) = 2*tanh(d/2).
+
+    Uses an adaptive secant slope for F and exact extrema
+    of the linearization residual.
+
+    Works with physical or consistently scaled kernels.
+    No auxiliary variables or nonlinear constraints.
+    """
+
+    vals = np.asarray([
+        lir_min, lir_max,
+        ki_min, ki_max, kr_min, kr_max
+    ], dtype=float)
+
+    if not np.all(np.isfinite(vals)):
+        return 0
+
+    dL, dU, kiL, kiU, krL, krU = map(float, vals)
+
+    kiL = max(0.0, kiL)
+    krL = max(0.0, krL)
+
+    if dL > dU or kiL > kiU or krL > krU:
+        return 0
+
+    h = dU - dL
+
+    if not np.isfinite(h):
+        return 0
+
+    # Bounds on the average kernel.
+    aL = max(
+        0.0,
+        np.nextafter(0.5*kiL + 0.5*krL, -np.inf)
+    )
+    aU = np.nextafter(
+        0.5*kiU + 0.5*krU, np.inf
+    )
+
+    if not np.isfinite(aU):
+        return 0
+
+    def F(d):
+        return 2.0 * np.tanh(0.5*d)
+
+    # Box-adaptive secant slope.
+    # Any rho >= 0 is valid; the secant slope is
+    # generally preferable to the fixed slope rho = 1.
+    rho = (
+        float(np.clip(
+            (F(dU) - F(dL)) / h, 0.0, 1.0
+        ))
+        if h > 0.0 else 0.0
+    )
+
+    # Compute extrema of
+    #     R(d) = F(d) - rho*(d-dL).
+    #
+    # Stationarity:
+    #     sech(d/2)^2 = rho.
+
+    pts = [dL, dU]
+
+    if 0.0 < rho < 1.0:
+        ds = 2.0 * np.arccosh(1.0 / np.sqrt(rho))
+
+        pts.extend(
+            v for v in (-ds, ds) if dL < v < dU
+        )
+
+    residual = [
+        F(v) - rho*(v-dL) for v in pts
+    ]
+
+    # Practical outward padding for floating-point errors.
+    pad = 64.0 * np.finfo(float).eps * (
+        1.0 + max(abs(v) for v in residual) + rho*h
+    )
+
+    cL = float(np.nextafter(
+        min(residual) - pad, -np.inf
+    ))
+    cU = float(np.nextafter(
+        max(residual) + pad, np.inf
+    ))
+
+    # Affine expressions, NOT new optimization variables.
+    a = 0.5*(ki + kr)
+    b = ki - kr
+    t = lam_i - lam_r - dL
+
+    # Four linear McCormick-tanh inequalities.
+    cons.extend([
+        b >= cL*a + rho*aL*t,
+        b >= (cL + rho*h)*a + rho*aU*(t-h),
+
+        b <= cU*a + rho*aU*t,
+        b <= (cU + rho*h)*a + rho*aL*(t-h),
+    ])
+
+    return 4
+            
 def add_mccormick_ratio_constraints(
     cons, ki, kr, lam_i, lam_r, lir_min, lir_max,
     ki_min, ki_max, kr_min, kr_max, name=None,
@@ -785,12 +1075,20 @@ def add_mccormick_sum_product_constraints(
     if sir_min > sir_max:
         raise ValueError("Invalid bounds on lambda_i + lambda_r")
 
-    pir_min, pir_max = float(np.exp(sir_min)), float(np.exp(sir_max))
+    with np.errstate(under="ignore"):
+        pir_min_raw = float(np.exp(sir_min))
+        pir_max_raw = float(np.exp(sir_max))
 
-    if pir_max == 0.0: return None, None
-    if not np.isfinite(pir_max):
+    if not np.isfinite(pir_max_raw):
         raise FloatingPointError("exp(sir_max) overflowed in sum/product relaxation")
+    # Skip numerically negligible product variables.
+    if pir_max_raw < np.finfo(float).tiny:
+        return None, None
 
+    # Round bounds outward.
+    pir_min = float(np.nextafter(pir_min_raw, 0.0))
+    pir_max = float(np.nextafter(pir_max_raw, np.inf))      
+      
     sir, pir = cp.Variable(), cp.Variable(nonneg=True)
 
     cons += [
@@ -803,19 +1101,19 @@ def add_mccormick_sum_product_constraints(
     ]
 
     width = sir_max - sir_min
-
     if width > secant_width_tol:
-        slope = -pir_max * np.expm1(-width) / width
-        cons.append(pir <= pir_min + slope * (sir - sir_min))
+        slope = -pir_max_raw * np.expm1(-width) / width
+        # Round downward because the slope is subtracted.
+        slope = float(np.nextafter(slope, 0.0))
+        # Anchor the secant at its upper endpoint.
+        cons.append(pir <= pir_max - slope * (sir_max - sir))
     else:
         cons.append(pir <= pir_max)
-
-    cons += [
-        pir >= ki_min * kr + kr_min * ki - ki_min * kr_min,
-        pir >= ki_max * kr + kr_max * ki - ki_max * kr_max,
-        pir <= ki_max * kr + kr_min * ki - ki_max * kr_min,
-        pir <= ki_min * kr + kr_max * ki - ki_min * kr_max,
-    ]
+        
+    cons += [pir >= ki_min * kr + kr_min * ki - ki_min * kr_min,
+             pir >= ki_max * kr + kr_max * ki - ki_max * kr_max,
+             pir <= ki_max * kr + kr_min * ki - ki_max * kr_min,
+             pir <= ki_min * kr + kr_max * ki - ki_min * kr_max,]
 
     return sir, pir
 
@@ -987,6 +1285,914 @@ def mode6_scaled_logratio_bounds(owner, l, u, pairs, scale_shift):
 
   return (np.nextafter(lo - pad, -np.inf), np.nextafter(hi + pad, np.inf))
 
+def mode6_scaled_logproduct_bounds(owner, l, u, pairs, scale_shift):
+  """Bounds on log(zeta_i * zeta_r), for all four kernels.
+
+  zeta_i = exp(scale_shift[i]) * k_i.
+
+  The coordinate sum of two kernel losses is convex and
+  symmetric about the midpoint of the two training points.
+
+  Its maximum is attained at an interval endpoint, and
+  its minimum at the projected midpoint.
+  """
+  X = np.asarray(owner.x, dtype=float)
+  n, dim = X.shape
+
+  l = np.asarray(l, dtype=float).ravel()
+  u = np.asarray(u, dtype=float).ravel()
+  pairs = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+  shift = np.asarray(scale_shift, dtype=float).reshape(n)
+
+  scale = np.broadcast_to(np.asarray(owner.X_scale, dtype=float).ravel(), (dim,))
+  theta = np.broadcast_to(np.asarray(owner.theta, dtype=float).ravel(), (dim,))
+
+  p = getattr(owner, "p", 2.0)
+  spec = owner.kernel_spec
+
+  i, r = pairs.T
+
+  # Coordinate losses at the two box endpoints.
+  at_l = gp_coordinate_loss(np.abs(l - X) / scale, theta, spec, p)
+  at_u = gp_coordinate_loss(np.abs(u - X) / scale, theta, spec, p)
+
+  sum_l = at_l[i] + at_l[r]
+  sum_u = at_u[i] + at_u[r]
+
+  # Maximum of the sum of the positive losses.
+  max_loss = np.maximum(sum_l, sum_u).sum(axis=1)
+
+  # Minimum of the sum of the positive losses.
+  midpoint = np.clip(0.5 * X[i] + 0.5 * X[r], l, u)
+  sum_mid = gp_coordinate_loss(np.abs(midpoint - X[i]) / scale, theta, spec, p) + gp_coordinate_loss(np.abs(midpoint - X[r]) / scale, theta, spec, p)
+
+  min_loss = sum_mid.sum(axis=1)
+
+  # log(zeta_i * zeta_r)
+  #   = shift_i + shift_r - loss_i - loss_r.
+  shift_sum = shift[i] + shift[r]
+
+  lo = shift_sum - max_loss
+  hi = shift_sum - min_loss
+
+  # Practical outward padding, consistent with
+  # mode6_scaled_logratio_bounds().
+  magnitude = ((sum_l + sum_u + sum_mid).sum(axis=1) + np.abs(shift[i]) + np.abs(shift[r]))
+
+  pad = (64.0 * np.finfo(float).eps * max(1, dim) * (1.0 + magnitude))
+
+  lo = np.nextafter(lo - pad, -np.inf)
+  hi = np.nextafter(hi + pad, np.inf)
+
+  # Both scaled kernels are bounded above by one.
+  hi = np.minimum(0.0, hi)
+
+  return lo, hi
+
+def mode6_pairvar_cuts(owner, l, u, zetavar, loss_shift_var, loss_offset,
+                       scale_shift, kscale, max_cuts=8, eta=0.9,
+                       score_tol=1.e-7):
+  """Construct selected pairwise variance constraints
+  at the current mode-6 relaxation optimizer.
+
+  No explicit kernel-product variables are introduced.
+
+  Returns
+  -------
+  cuts : list
+      Additional convex quadratic constraints.
+  info : dict
+      Pair selection and violation statistics.
+  """
+
+  C = np.asarray(owner.C, dtype=float)
+  n = C.shape[0]
+
+  if not 0.0 < eta < 1.0:
+    raise ValueError("eta must belong to (0,1)")
+
+  zeta = np.asarray(zetavar.value, dtype=float).ravel()
+
+  scaled_lam = -loss_shift_var - loss_offset
+  lam = np.asarray(scaled_lam.value, dtype=float).ravel()
+
+  kscale = np.asarray(kscale, dtype=float).ravel()
+
+  if not (np.all(np.isfinite(zeta)) and np.all(np.isfinite(lam))):
+    raise FloatingPointError("Nonfinite relaxation solution")
+
+  # ----------------------------------------------------------
+  # 1. All off-diagonal kernel pairs.
+  # ----------------------------------------------------------
+  ii, rr = np.triu_indices(n, k=1)
+  pairs = np.column_stack((ii, rr))
+
+  info = {"npairs": len(pairs), "nviolated": 0, "ncuts": 0, "max_score": 0.0, "max_cut_vio": 0.0, "selected": [],}
+
+  if len(pairs) == 0 or max_cuts <= 0:
+    return [], info
+
+  sigL, sigU = mode6_scaled_logproduct_bounds(owner, l, u, pairs, scale_shift)
+
+  if (not np.all(np.isfinite(sigL)) or not np.all(np.isfinite(sigU)) or np.any(sigL > sigU)):
+    raise FloatingPointError("Invalid log-product bounds")
+
+  # ----------------------------------------------------------
+  # 2. Upper exponential secants for scaled products.
+  # ----------------------------------------------------------
+  width = sigU - sigL
+
+  with np.errstate(under="ignore"):
+    pU_raw = np.exp(sigU)
+    pU = np.nextafter(pU_raw, np.inf)
+
+    slope = np.zeros_like(width)
+
+    np.divide(-pU_raw * np.expm1(-width), width, out=slope, where=width > 1.e-12,)
+
+    slope = np.nextafter(slope, 0.0)
+
+    product_scale = kscale[ii] * kscale[rr]
+
+  # Upper secant evaluated at the relaxation optimizer.
+  sir = lam[ii] + lam[rr]
+  U_scaled = pU - slope * (sigU - sir)
+
+  # Rank-one violations in scaled kernel space.
+  violation = zeta[ii] * zeta[rr] - U_scaled
+  active = ((violation > 1.e-8) & (pU_raw >= np.finfo(float).tiny) & (product_scale >= np.finfo(float).tiny))
+  info["nviolated"] = int(np.count_nonzero(active))
+
+  if not np.any(active):
+    return [], info
+
+  # ----------------------------------------------------------
+  # 3. Rank pairs by their predicted variance tightening.
+  #
+  # g_ir = C.T @ (e_i - e_r)
+  # rho_ir = eta / ||g_ir||^2
+  # ----------------------------------------------------------
+  candidates = np.flatnonzero(active)
+  G = C[ii[candidates], :] - C[rr[candidates], :]
+
+  denom = np.einsum("ij,ij->i", G, G)
+  valid = np.isfinite(denom) & (denom > 1.e-12)
+
+  rho = np.zeros_like(denom)
+  rho[valid] = eta / denom[valid]
+
+  scores = (4.0 * rho * product_scale[candidates] * violation[candidates])
+  scores[~valid] = 0.0
+
+  info["max_score"] = float(np.max(scores))
+  order = np.argsort(-scores, kind="stable")
+
+  # ----------------------------------------------------------
+  # 4. Constant-trend GP projection.
+  #
+  # P = I - q*q.T, where q is the normalized
+  # C^{-1}*ones vector.
+  # ----------------------------------------------------------
+  q = linalg.solve_triangular(C, np.ones(n), lower=True)
+  q /= np.linalg.norm(q)
+  P = np.eye(n) - np.outer(q, q)
+
+  # Check consistency with the existing GP variance model.
+  M = -0.5 * np.asarray(owner.A_obj, dtype=float)
+  M = 0.5 * (M + M.T)
+
+  projection_error = float(np.linalg.norm(P - M, ord="fro"))
+
+  if projection_error > 1.e-7:
+    raise RuntimeError("Pairwise variance: inconsistent GP projection")
+
+  sigma2 = float(owner.sigma2)
+  sigma_f = np.sqrt(sigma2)
+
+  b = np.asarray(owner.b_obj, dtype=float).ravel()
+  c = float(np.asarray(owner.c_obj).reshape(()))
+
+  z = owner.X[:-1]
+  s = owner.X[-1]
+
+  # P*z without explicitly multiplying by a dense matrix.
+  Pz = z - cp.multiply(q, q @ z)
+
+  rhs_base = c + b @ z
+
+  # Stable evaluation of 1 - sqrt(1-eta).
+  tau = eta / (1.0 + np.sqrt(1.0 - eta))
+
+  # ----------------------------------------------------------
+  # 5. Construct the selected convex quadratic constraints.
+  # ----------------------------------------------------------
+  cuts = []
+
+  for t in order:
+    if len(cuts) >= max_cuts:
+      break
+    if scores[t] <= score_tol:
+      break
+    j = candidates[t]
+    i, r = int(ii[j]), int(rr[j])
+    gij = G[t]
+    rho_ir = float(rho[t])
+    # Unit vector in the direction of g_ir.
+    v = gij / np.sqrt(denom[t])
+    # Remove numerical contamination in the trend direction.
+    a = v - q * (q @ v)
+    anorm = np.linalg.norm(a)
+
+    if anorm <= 1.e-12:
+      continue
+
+    a /= anorm
+
+    # Allow for floating-point discrepancy between the
+    # GP projection and the projected pair direction.
+    pad = projection_error + 2.0 * eta * np.linalg.norm(a - v) + 1.e-10 * (1.0 + abs(c) + np.linalg.norm(b) + rho_ir * (kscale[i] + kscale[r])**2)
+
+    if scores[t] <= score_tol + pad:
+      continue
+
+    # Factor of the PSD rank-one downdate:
+    #
+    # ||Pz - tau*a*(a.T*z)||^2
+    #   = z.T @ (P - rho_ir*g_ir*g_ir.T) @ z
+    #
+    # in exact arithmetic.
+    residual = Pz - tau * cp.multiply(a, a @ z)
+
+    # Physical kernel sum, using scaled variables.
+    ksum = (kscale[i] * zetavar[i] + kscale[r] * zetavar[r])
+
+    # Affine upper exponential secant in scaled space.
+    sir_expr = scaled_lam[i] + scaled_lam[r]
+    Uir_scaled = (float(pU[j]) - float(slope[j]) * (float(sigU[j]) - sir_expr))
+
+    # Convert the product secant to physical k units.
+    Uir = float(product_scale[j]) * Uir_scaled
+
+    # New convex variance constraint.
+    lhs = (cp.square(s / sigma_f) + cp.sum_squares(residual) + cp.square(np.sqrt(rho_ir) * ksum))
+
+    rhs = rhs_base + 4.0 * rho_ir * Uir + pad
+
+    cut = lhs <= rhs
+
+    if not cut.is_dcp():
+      raise RuntimeError("Pairwise variance cut is not DCP")
+
+    # Actual violation at the current relaxation solution.
+    cut_vio = float(np.max(cut.violation()))
+
+    if cut_vio <= score_tol:
+      continue
+
+    cuts.append(cut)
+    info["selected"].append((i, r))
+    info["max_cut_vio"] = max(info["max_cut_vio"], cut_vio)
+  info["ncuts"] = len(cuts)
+  return cuts, info
+
+def mode6_pairvar_resolve(owner, prob0, cons, l, u,
+                          zetavar, loss_shift_var, loss_offset,
+                          scale_shift, kscale,
+                          opt_tol, opt_rel_tol, max_iters):
+  """Optionally strengthen the mode-6 LCB relaxation.
+
+  HIOP_MODE6_PAIRVAR:
+    off   : original behavior
+    probe : root comparison, retain original bound
+    root  : use strengthened bound at root only
+    all   : use strengthened bound at every BnB box
+  """
+
+  scope = os.environ.get("HIOP_MODE6_PAIRVAR", "off").strip().lower()
+
+  L0 = float(prob0.value)
+
+  if scope == "off":
+    return L0, prob0
+
+  if scope not in ("probe", "root", "all"):
+    raise ValueError(f"Unknown pairvar mode: {scope}")
+
+  limits = np.asarray(owner.gpsurrogate.xlimits)
+
+  is_root = (np.array_equal(l, limits[:, 0]) and np.array_equal(u, limits[:, 1]))
+
+  if not is_root and scope != "all":
+    return L0, prob0
+
+  max_cuts = int(os.environ.get("HIOP_MODE6_PAIRVAR_MAX_CUTS", "8"))
+
+  eta = float(os.environ.get("HIOP_MODE6_PAIRVAR_ETA", "0.9"))
+
+  t0 = time.perf_counter()
+
+  # Preserve baseline primal and dual solutions.
+  # Important for probe mode and failed strengthened solves.
+  variables = prob0.variables()
+
+  dual_variables = [dv for con in prob0.constraints for dv in con.dual_variables]
+
+  saved = [(var, None if var.value is None else np.array(var.value, copy=True)) for var in variables + dual_variables]
+
+  adopt = False
+  L1 = L0
+  status = "not_run"
+
+  info = {"npairs": 0, "nviolated": 0, "ncuts": 0, "max_score": 0.0, "max_cut_vio": 0.0, "selected": [],}
+
+  try:
+
+    cuts, info = mode6_pairvar_cuts(owner, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, max_cuts=max_cuts, eta=eta,)
+
+    if cuts:
+
+      prob1 = cp.Problem(cp.Minimize(owner.obj2), list(cons) + cuts)
+
+      L1 = float(prob1.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, tol_gap_abs=opt_tol, tol_gap_rel=opt_rel_tol,
+                             max_iter=max_iters, max_threads=1, warm_start=True, verbose=False,))
+
+      status = str(prob1.status)
+      numerical_tol = max(10.0 * opt_tol, 10.0 * opt_rel_tol * max(1.0, abs(L0), abs(L1)))
+      if (prob1.status == cp.OPTIMAL and np.isfinite(L1)):
+        if L1 < L0 - numerical_tol:
+          status = "nonmonotone"
+
+        elif scope != "probe":
+          # Conservative margin consistent with the
+          # existing numerical bounding approach.
+          L1_safe = L1 - numerical_tol
+
+          if L1_safe > L0:
+            adopt = True
+
+    else:
+      status = "no_violated_cuts"
+
+  except Exception as exc:
+    status = ("failed_" + type(exc).__name__)
+
+    if is_root:
+      print(f"MODE6_PAIRVAR_FAILED {exc}", flush=True)
+
+  finally:
+    if not adopt:
+
+      # Preserve original relaxation solution and its duals.
+      for var, value in saved:
+        var.save_value(value)
+
+  if is_root:
+    selected = ",".join(f"{i}:{r}" for i, r in info["selected"])
+
+    print(
+      f"MODE6_PAIRVAR "
+      f"kernel={owner.kernel_spec} "
+      f"power={getattr(owner, 'p', np.nan)} "
+      f"ntrain={len(owner.gamma)} "
+      f"scope={scope} "
+      f"npairs={info['npairs']} "
+      f"nviolated={info['nviolated']} "
+      f"ncuts={info['ncuts']} "
+      f"L0={L0:.12e} "
+      f"L1={L1:.12e} "
+      f"improvement={L1-L0:.12e} "
+      f"max_score={info['max_score']:.12e} "
+      f"max_cut_vio={info['max_cut_vio']:.12e} "
+      f"eta={eta:.4f} "
+      f"adopted={int(adopt)} "
+      f"status={status} "
+      f"wall_s={time.perf_counter()-t0:.6e} "
+      f"pairs={selected}",
+      flush=True
+    )
+
+  if adopt:
+    return L1_safe, prob1
+
+  return L0, prob0
+
+def stats_mode6_rankone(owner, l, u, zetavar, loss_shift_var, loss_offset,
+                        scale_shift, zetaL, zetaU, tol=1.e-7):
+  """Check feasibility of P = zeta*zeta^T in the lifted
+  exponential/McCormick product relaxation.
+
+  Checks all pairs, including diagonal entries.
+  No additional optimization solves.
+  """
+
+  zeta = np.asarray(zetavar.value, dtype=float).ravel()
+
+  lam = (-np.asarray(loss_shift_var.value, dtype=float).ravel() - np.asarray(loss_offset, dtype=float).ravel())
+
+  n = len(zeta)
+
+  if not (np.all(np.isfinite(zeta)) and np.all(np.isfinite(lam))):
+    raise FloatingPointError("Nonfinite relaxation solution")
+
+  # All pairs, including diagonal.
+  i, r = np.triu_indices(n)
+  pairs = np.column_stack((i, r))
+
+  # Bounds on log(zeta_i * zeta_r).
+  sigL, sigU = mode6_scaled_logproduct_bounds(owner, l, u, pairs, scale_shift)
+
+  # Rank-one candidate and associated log-product.
+  pir = zeta[i] * zeta[r]
+  sir = lam[i] + lam[r]
+
+  with np.errstate(under="ignore"):
+    pL_raw = np.exp(sigL)
+    pU_raw = np.exp(sigU)
+    exp_sir = np.exp(sir)
+
+  # Match the numerical screening in the modified
+  # add_mccormick_sum_product_constraints().
+  active = pU_raw >= np.finfo(float).tiny
+
+  if not np.any(active):
+    return (f"MODE6_RANKONE ntrain={n} " "interpretation=no_active_pairs")
+
+  if np.any(sigL > sigU):
+    raise FloatingPointError("Invalid product log bounds")
+
+  pL = np.nextafter(pL_raw, 0.0)
+  pU = np.nextafter(pU_raw, np.inf)
+
+  # ------------------------------------------------------------
+  # 1. Upper exponential envelope.
+  # ------------------------------------------------------------
+  width = sigU - sigL
+  slope = np.zeros_like(width)
+
+  np.divide(-pU_raw * np.expm1(-width), width, out=slope, where=width > 1.e-12)
+
+  slope = np.nextafter(slope, 0.0)
+
+  secant = pU - slope * (sigU - sir)
+
+  vio_secant = np.maximum(pir - secant, 0.0)
+
+  # ------------------------------------------------------------
+  # 2. Lower exponential envelope.
+  # ------------------------------------------------------------
+  vio_exp = np.maximum(exp_sir - pir, 0.0)
+
+  # ------------------------------------------------------------
+  # 3. Four McCormick inequalities.
+  # ------------------------------------------------------------
+  li, ui = zetaL[i], zetaU[i]
+  lr, ur = zetaL[r], zetaU[r]
+
+  zi, zr = zeta[i], zeta[r]
+
+  mcL1 = li*zr + lr*zi - li*lr
+  mcL2 = ui*zr + ur*zi - ui*ur
+  mcU1 = ui*zr + lr*zi - ui*lr
+  mcU2 = li*zr + ur*zi - li*ur
+
+  vio_mc = np.maximum.reduce([mcL1 - pir, mcL2 - pir, pir - mcU1, pir - mcU2, np.zeros_like(pir)])
+
+  # ------------------------------------------------------------
+  # 4. Bounds on auxiliary variables.
+  # ------------------------------------------------------------
+  vio_log = np.maximum.reduce([sigL - sir, sir - sigU, np.zeros_like(sir)])
+
+  vio_product = np.maximum.reduce([pL - pir, pir - pU, -pir, np.zeros_like(pir)])
+
+  # Original bounds on the scaled kernel variables.
+  vio_zeta = float(np.max(np.maximum.reduce([zetaL - zeta, zeta - zetaU, np.zeros_like(zeta)])))
+
+  # ------------------------------------------------------------
+  # 5. Aggregate violations.
+  # ------------------------------------------------------------
+  vio = np.maximum.reduce([vio_secant, vio_exp, vio_mc, vio_log, vio_product])
+  bad = active & (vio > tol)
+  bad_secant = active & (vio_secant > tol)
+
+  nbad = int(np.count_nonzero(bad))
+  nbad_diag = int(np.count_nonzero(bad & (i == r)))
+  nbad_offdiag = int(np.count_nonzero(bad & (i != r)))
+
+  # Pair with largest violation.
+  worst = int(np.argmax(np.where(active, vio, -np.inf)))
+
+  maxvio = float(vio[worst])
+
+  feasible = nbad == 0 and vio_zeta <= tol
+
+  interpretation = ("rankone_feasible" if feasible else "rankone_infeasible")
+
+  return (
+    f"MODE6_RANKONE "
+    f"kernel={owner.kernel_spec} "
+    f"power={getattr(owner, 'p', np.nan)} "
+    f"ntrain={n} "
+    f"npairs={len(pairs)} "
+    f"nactive={np.count_nonzero(active)} "
+    f"nskipped={np.count_nonzero(~active)} "
+    f"nbad={nbad} "
+    f"nbad_diag={nbad_diag} "
+    f"nbad_offdiag={nbad_offdiag} "
+    f"nbad_secant={np.count_nonzero(bad_secant)} "
+    f"maxvio={maxvio:.10e} "
+    f"maxvio_secant={np.max(vio_secant[active]):.10e} "
+    f"maxvio_exp={np.max(vio_exp[active]):.10e} "
+    f"maxvio_mc={np.max(vio_mc[active]):.10e} "
+    f"maxvio_log={np.max(vio_log[active]):.10e} "
+    f"maxvio_product={np.max(vio_product[active]):.10e} "
+    f"maxvio_zeta={vio_zeta:.10e} "
+    f"worst_pair={i[worst]},{r[worst]} "
+    f"worst_pir={pir[worst]:.10e} "
+    f"worst_secant={secant[worst]:.10e} "
+    f"tol={tol:.1e} "
+    f"interpretation={interpretation}"
+  )
+
+
+def mode6_fullmoment_constraints(owner, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU):
+  """Full scaled kernel-product moment relaxation.
+
+  Returns
+  -------
+  mom_cons : list
+      PSD moment consistency, product envelopes,
+      McCormick constraints, and lifted kernel norm.
+
+  var_cons : list
+      Lifted posterior variance constraint.
+
+  M : cp.Variable
+      Symmetric scaled kernel-product moment matrix.
+  """
+
+  C = np.asarray(owner.C, dtype=float)
+  n = C.shape[0]
+
+  kscale = np.asarray(kscale, dtype=float).ravel()
+  zetaL = np.asarray(zetaL, dtype=float).ravel()
+  zetaU = np.asarray(zetaU, dtype=float).ravel()
+
+  zeta = zetavar
+  lam = -loss_shift_var - loss_offset
+
+  # ----------------------------------------------------------
+  # 1. Full symmetric moment matrix.
+  # ----------------------------------------------------------
+  M = cp.Variable((n, n), symmetric=True, name="kernel_moment")
+
+  zeta_col = cp.reshape(zeta, (n, 1), order="F")
+
+  moment_block = cp.bmat([
+    [np.ones((1, 1)), zeta_col.T],
+    [zeta_col, M],
+  ])
+
+  mom_cons = [
+    moment_block >> 0
+  ]
+
+  # ----------------------------------------------------------
+  # 2. All pairs, including the diagonal.
+  # ----------------------------------------------------------
+  ii, rr = np.triu_indices(n)
+  pairs = np.column_stack((ii, rr))
+
+  pir = M[ii, rr]
+  sir = lam[ii] + lam[rr]
+
+  sigL, sigU = mode6_scaled_logproduct_bounds(
+    owner, l, u, pairs, scale_shift
+  )
+
+  if (
+      not np.all(np.isfinite(sigL))
+      or not np.all(np.isfinite(sigU))
+      or np.any(sigL > sigU)
+  ):
+    raise FloatingPointError(
+      "Invalid moment log-product bounds"
+    )
+
+  width = sigU - sigL
+
+  with np.errstate(under="ignore"):
+
+    pL_raw = np.exp(sigL)
+    pU_raw = np.exp(sigU)
+
+    pL = np.nextafter(pL_raw, 0.0)
+    pU = np.nextafter(pU_raw, np.inf)
+
+    slope = np.zeros_like(width)
+
+    np.divide(
+      -pU_raw * np.expm1(-width),
+      width,
+      out=slope,
+      where=width > 1.e-12
+    )
+
+    slope = np.nextafter(slope, 0.0)
+
+  # ----------------------------------------------------------
+  # 3. Product and log-product bounds.
+  # ----------------------------------------------------------
+  mom_cons += [
+    sir >= sigL,
+    sir <= sigU,
+    pir >= pL,
+    pir <= pU,
+  ]
+
+  # ----------------------------------------------------------
+  # 4. Exponential lower and upper envelopes.
+  # ----------------------------------------------------------
+  active = np.flatnonzero(
+    pU_raw >= np.finfo(float).tiny
+  )
+
+  if active.size > 0:
+
+    mom_cons += [
+      cp.ExpCone(
+        sir[active],
+        np.ones(active.size),
+        pir[active]
+      ),
+
+      pir[active] <= (
+        pU[active]
+        - cp.multiply(
+          slope[active],
+          sigU[active] - sir[active]
+        )
+      ),
+    ]
+
+  # ----------------------------------------------------------
+  # 5. All four McCormick inequalities.
+  # ----------------------------------------------------------
+  li, ui = zetaL[ii], zetaU[ii]
+  lr, ur = zetaL[rr], zetaU[rr]
+
+  zi, zr = zeta[ii], zeta[rr]
+
+  mul = cp.multiply
+
+  mom_cons += [
+    pir >= mul(li, zr) + mul(lr, zi) - li*lr,
+    pir >= mul(ui, zr) + mul(ur, zi) - ui*ur,
+    pir <= mul(ui, zr) + mul(lr, zi) - ui*lr,
+    pir <= mul(li, zr) + mul(ur, zi) - li*ur,
+  ]
+
+  # ----------------------------------------------------------
+  # 6. Map scaled kernel moments to whitened moments.
+  #
+  # z = T*zeta, T = C^{-1}*diag(kscale)
+  # ----------------------------------------------------------
+  T = linalg.solve_triangular(C, np.diag(kscale), lower=True)
+
+  P = -0.5 * np.asarray(owner.A_obj, dtype=float)
+  P = 0.5 * (P + P.T)
+
+  A_scaled = T.T @ P @ T
+  A_scaled = 0.5 * (A_scaled + A_scaled.T)
+
+  G_scaled = T.T @ T
+  G_scaled = 0.5 * (G_scaled + G_scaled.T)
+
+  # ----------------------------------------------------------
+  # 7. Lifted norm constraint.
+  #
+  # Every actual whitened kernel vector satisfies ||z|| <= 1.
+  # Therefore E[||z||^2] <= 1.
+  # ----------------------------------------------------------
+  mom_cons.append(cp.sum(cp.multiply(G_scaled, M)) <= 1.0)
+
+  # ----------------------------------------------------------
+  # 8. Lifted posterior variance constraint.
+  # ----------------------------------------------------------
+  sigma2 = float(owner.sigma2)
+
+  b = np.asarray(owner.b_obj, dtype=float).ravel()
+  c = float(np.asarray(owner.c_obj).reshape(()))
+
+  z = owner.X[:-1]
+  s = owner.X[-1]
+
+  var_cons = [cp.square(s / np.sqrt(sigma2)) + cp.sum(cp.multiply(A_scaled, M)) <= c + b @ z]
+
+  return mom_cons, var_cons, M
+
+def add_sampled_innerhull_constraints(owner, data):
+  """
+  Construct objective-specific cuts using sampled inner hulls.
+
+  IMPORTANT: These constraints are not certified over the
+  continuous spatial domain. Diagnostic use only.
+
+  Coordinates:
+      z = C^{-1} k
+      s = posterior standard deviation in original output units
+  """
+
+  z = owner.X[:-1]
+  s = owner.X[-1]
+
+  mu_expr = (owner.b_obj2[:-1] @ z + owner.c_obj2)
+  g_z = data["g_z"]
+  tau = data["tau"]
+
+  # Kernel-hull supporting inequality.
+  cutK = (g_z @ z >= data["rhsK"])
+  # Joint kernel-variance supporting inequality.
+  cutV = (tau * cp.square(s) <= mu_expr - data["rhsV"])
+
+  return cutK, cutV
+
+def mode6_sampled_innerhull_probe(owner, prob0, data):
+  """
+  Compare four relaxations of the same frozen GP:
+
+      L0  : baseline
+      LK  : kernel cut
+      LV  : variance cut
+      LKV : both cuts
+
+  Only called on a disposable diagnostic branching_wrapper.
+  Does not return any strengthened bound to the BnB search.
+  """
+
+  L0 = float(prob0.value)
+
+  cutK, cutV = add_sampled_innerhull_constraints(owner, data)
+  result = {"L0": L0, "status0": str(prob0.status),}
+
+  # Measure violations at the baseline relaxation optimizer.
+  X0 = np.asarray(owner.X.value, dtype=float).ravel()
+  z0 = X0[:-1]
+  s0 = float(X0[-1])
+
+  mu0 = float(owner.b_obj2[:-1] @ z0 + owner.c_obj2)
+  result["violK"] = max(0.0, float(data["rhsK"] - data["g_z"] @ z0))
+  result["violV"] = max(0.0, float(data["tau"] * s0**2 - mu0 + data["rhsV"]))
+
+  baseline_cons = list(prob0.constraints)
+  experiments = [("K",  [cutK]), ("V",  [cutV]), ("KV", [cutK, cutV]),]
+
+  for name, cuts in experiments:
+    t0 = time.perf_counter()
+
+    result["L" + name] = np.nan
+    result["status" + name] = "not_run"
+
+    try:
+      problem = cp.Problem(prob0.objective, baseline_cons + cuts)
+      value = problem.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, verbose=False, warm_start=False,
+                            tol_gap_abs=1.e-8, tol_gap_rel=1.e-8, tol_feas=1.e-8, max_iter=300, max_threads=1,)
+      result["status" + name] = str(problem.status)
+
+      if (problem.status == cp.OPTIMAL and value is not None and np.isfinite(value)):
+        result["L" + name] = float(value)
+
+    except Exception as exc:
+      result["status" + name] = type(exc).__name__
+    finally:
+      result["time" + name] = (time.perf_counter() - t0)
+    result["gain" + name] = (result["L" + name] - L0)
+
+  return result
+
+def mode6_fullmoment_probe(owner, prob0, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU):
+  """Compare full moment relaxations at the root.
+
+  Diagnostic only: always restore the original mode-6
+  primal and dual solutions.
+  """
+
+  if os.environ.get(
+      "HIOP_MODE6_MOMENT_PROBE", "0"
+  ) != "1":
+    return
+
+  limits = np.asarray(owner.gpsurrogate.xlimits)
+
+  is_root = (
+    np.array_equal(l, limits[:, 0])
+    and np.array_equal(u, limits[:, 1])
+  )
+
+  if not is_root:
+    return
+
+  n = len(owner.gamma)
+
+  # Optional restriction to selected GP sizes.
+  sizes = os.environ.get("HIOP_MODE6_MOMENT_NTRAIN", "").strip()
+
+  if sizes:
+    selected_sizes = {int(v) for v in sizes.split(",")}
+    if n not in selected_sizes:
+      return
+
+  L0 = float(prob0.value)
+  LK = np.nan
+  LV = np.nan
+  statusK = "not_run"
+  statusV = "not_run"
+  timeK = np.nan
+  timeV = np.nan
+  eigK = np.nan
+  eigV = np.nan
+
+  # Save all baseline primal and dual values.
+  variables = list(prob0.variables())
+
+  dual_variables = [dv for con in prob0.constraints for dv in con.dual_variables]
+
+  saved = [(var, None if var.value is None else np.array(var.value, copy=True)) for var in variables + dual_variables]
+
+  tol = float(os.environ.get("HIOP_MODE6_MOMENT_TOL", "1.e-7"))
+
+  def solve(problem):
+
+    t0 = time.perf_counter()
+
+    value = problem.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, tol_gap_abs=tol, tol_gap_rel=tol, tol_feas=tol, max_iter=500, max_threads=1, verbose=False)
+
+    elapsed = time.perf_counter() - t0
+
+    return float(value), str(problem.status), elapsed
+
+  def moment_min_eig(M):
+
+    if M.value is None or zetavar.value is None:
+      return np.nan
+
+    zeta = np.asarray(zetavar.value).ravel()
+    covariance = (np.asarray(M.value) - np.outer(zeta, zeta))
+    covariance = 0.5 * (covariance + covariance.T)
+    return float(np.linalg.eigvalsh(covariance)[0])
+
+  try:
+    mom_cons, var_cons, M = (mode6_fullmoment_constraints(owner, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU))
+    # --------------------------------------------------------
+    # Full moment constraints, original variance.
+    # --------------------------------------------------------
+    probK = cp.Problem(
+      prob0.objective,
+      list(prob0.constraints) + mom_cons
+    )
+
+    LK, statusK, timeK = solve(probK)
+
+    eigK = moment_min_eig(M)
+
+    # --------------------------------------------------------
+    # Full moment constraints, lifted variance.
+    # --------------------------------------------------------
+    probV = cp.Problem(prob0.objective, list(prob0.constraints) + mom_cons + var_cons)
+
+    LV, statusV, timeV = solve(probV)
+
+    eigV = moment_min_eig(M)
+
+  except Exception as exc:
+    print(f"MODE6_MOMENT_FAILED " f"ntrain={n} error={exc}", flush=True)
+
+  finally:
+
+    # The SDP results must not affect the BnB search.
+    for var, value in saved:
+      var.save_value(value)
+
+  print(
+    f"MODE6_MOMENT "
+    f"kernel={owner.kernel_spec} "
+    f"power={getattr(owner, 'p', np.nan)} "
+    f"ntrain={n} "
+    f"nproducts={n*(n+1)//2} "
+    f"L0={L0:.12e} "
+    f"LK={LK:.12e} "
+    f"LV={LV:.12e} "
+    f"gain_kernel={LK-L0:.12e} "
+    f"gain_variance={LV-LK:.12e} "
+    f"gain_total={LV-L0:.12e} "
+    f"statusK={statusK} "
+    f"statusV={statusV} "
+    f"mineigK={eigK:.6e} "
+    f"mineigV={eigV:.6e} "
+    f"timeK={timeK:.6e} "
+    f"timeV={timeV:.6e}",
+    flush=True
+  )
+
 def select_mode6_ratio_rows(pairs, deltaL, deltaU, zetaL, zetaU, importance,
                             max_pairs, log_tol=1.e-10, path_screen=True):
   """Return (src, dst, a, b) rows: a*zeta[dst] <= b*zeta[src]. 
@@ -1157,6 +2363,10 @@ class GPBoundComputationCommon:
     # opt_mode = 4 (opt_mode 3 but with alternative to ratio constraints on k)
     cons = [self.cons2 >= 0, self.en1 @ self.X >= 0]
 
+    product_start = None
+    product_probe_L0 = None
+    product_probe_ncons = 0
+    
     diagnostics_output = ""
 
     # opt_mode 5 and 6 enforce these as self.C2 @ self.X == kvec, with kvec being a scaling of the new
@@ -1483,7 +2693,7 @@ class GPBoundComputationCommon:
 
           deltaL, deltaU = mode6_scaled_logratio_bounds(self, l, u, pairs, scale_shift)
 
-          c1 = 1
+          c1 = float(os.environ.get("HIOP_MODE6_LINEAR_RATIO_C1", "1"))
           rows, self._mode6_ratio_stats = select_mode6_ratio_rows(pairs=pairs, deltaL=deltaL, deltaU=deltaU,
                                                                   zetaL=zetaL, zetaU=zetaU, importance=Ai,
                                                                   max_pairs=int(c1 * ntrain), log_tol=1.e-10,
@@ -1497,7 +2707,125 @@ class GPBoundComputationCommon:
 
             # One vector constraint containing the selected two-nonzero rows.
             cons.append(cp.multiply(a, zetavar[dst]) <= cp.multiply(b, zetavar[src]))
+
+          # ----------------------------------------------------
+          # Optional scaled kernel-product convexifications.
+          # ----------------------------------------------------
+          product_mode = os.environ.get("HIOP_MODE6_PRODUCTS", "off").strip().lower()
+          if product_mode not in ("off", "simple", "ratio_informed", "mccormick", "mccormick_ratio", "mccormick_tanh", "all"):
+            raise ValueError(f"Unknown product mode: {product_mode}")
+
+          product_start = len(cons)
+          
+          if product_mode != "off":
+            use_simple = product_mode in ("simple", "all")
+            use_ratio_informed = product_mode in ("ratio_informed", "all")
+            use_mccormick_ratio = product_mode in ("mccormick_ratio", "all")
+            use_mccormick = product_mode in ("mccormick", "all")
+            use_mccormick_tanh = product_mode in ("mccormick_tanh", "all")
+            # Product-pair budget, independent of the ratio budget.
+            max_product_pairs = max(0, int(os.environ.get("HIOP_MODE6_PRODUCT_MAX_PAIRS", str(ntrain))))
+            # Reuse existing LCB importance scores.
+            scores = Ai[pairs[:, 0]] + Ai[pairs[:, 1]]
+            order = np.lexsort((pairs[:, 1], pairs[:, 0], -scores))
+            selected = order[:max_product_pairs]
+            product_pairs = pairs[selected]
+
+            # Bounds on log(zeta_i * zeta_r).
+            if product_mode != "mccormick_tanh":
+              sigmaL, sigmaU = mode6_scaled_logproduct_bounds(self, l, u, product_pairs, scale_shift)
+
+            # Shifted log-kernel expressions.
+            # log(zeta_i) = lambda_i + scale_shift[i].
+            scaled_lamvar = -loss_shift_var - loss_offset
+
+            #if use_simple:
+            #  print(f"HIOP_MODE6_PRODUCTS: add_product_constraints ", flush=True)
+
+            #if use_ratio_informed:
+            #  print(f"HIOP_MODE6_PRODUCTS: add_ratio_informed_product_constraints ", flush=True)
+              
+            #if use_mccormick:
+            #  print(f"HIOP_MODE6_PRODUCTS: add_mccormick_sum_product_constraints", flush=True)
             
+            for j, pair_index in enumerate(selected):
+              i, r = map(int, pairs[pair_index])
+
+              # Four linear McCormick-tanh cuts.
+              if use_mccormick_tanh:
+                add_mccormick_tanh_constraints(cons, zetavar[i], zetavar[r], scaled_lamvar[i], scaled_lamvar[r],
+                                               float(deltaL[pair_index]), float(deltaU[pair_index]), float(zetaL[i]),
+                                               float(zetaU[i]), float(zetaL[r]), float(zetaU[r]),)
+
+              # No sum/product bounds needed in tanh-only mode.
+              if product_mode == "mccormick_tanh":
+                continue
+              
+              sirL = float(sigmaL[j])
+              sirU = float(sigmaU[j])
+
+              # Skip optional cuts if numerical bounds
+              # are inconsistent.
+              if (not np.all(np.isfinite([sirL, sirU])) or sirL > sirU):
+                continue
+
+              # ----------------------------------------------
+              # 1. Simple product inequalities.
+              # ----------------------------------------------
+              if use_simple:
+                add_product_constraints(cons, zetavar[i], zetavar[r], sirL, sirU)
+
+              # ----------------------------------------------
+              # 2. Ratio-informed product inequalities.
+              # ----------------------------------------------
+              if use_ratio_informed:
+                add_ratio_informed_product_constraints(cons, zetavar[i], zetavar[r], float(deltaL[pair_index]), float(deltaU[pair_index]), sirL, sirU)
+
+              # ----------------------------------------------
+              # 3. Lifted exponential/McCormick relaxation.
+              # ----------------------------------------------
+              if use_mccormick:
+                sir, pir = add_mccormick_sum_product_constraints(cons, zetavar[i], zetavar[r], scaled_lamvar[i], scaled_lamvar[r],
+                                                                 float(zetaL[i]), float(zetaU[i]), float(zetaL[r]), float(zetaU[r]), sirL, sirU)
+
+              if use_mccormick_ratio:
+                add_mccormick_ratio_constraints(cons, zetavar[i], zetavar[r], scaled_lamvar[i], scaled_lamvar[r], float(deltaL[pair_index]), float(deltaU[pair_index]),
+                                                float(zetaL[i]), float(zetaU[i]), float(zetaL[r]), float(zetaU[r]), name=f"ratio_{i}_{r}", add_linear_ratio_rows=False)
+
+        # Compare original and strengthened relaxations at root only.
+        if (opt_mode == 6 and mode == 0 and product_start is not None and os.environ.get("HIOP_MODE6_PRODUCT_PROBE", "0") == "1"):
+          limits = np.asarray(self.gpsurrogate.xlimits)
+          is_root = (np.array_equal(l, limits[:, 0]) and np.array_equal(u, limits[:, 1]))
+
+          if is_root:
+            product_probe_ncons = len(cons) - product_start
+
+            print(f"MODE6_PRODUCT_BUILD "
+                  f"mode={os.environ.get('HIOP_MODE6_PRODUCTS')} "
+                  f"ntrain={ntrain} "
+                  f"added_constraints={product_probe_ncons}",
+                  flush=True)
+
+            if product_probe_ncons > 0:
+              try:
+                prob0 = cp.Problem(cp.Minimize(self.obj2), cons[:product_start])
+                val0 = prob0.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, tol_gap_abs=1.e-8, tol_gap_rel=1.e-8, max_iter=300, max_threads=1)
+
+                if prob0.status == cp.OPTIMAL:
+                  product_probe_L0 = float(val0)
+
+              except Exception as exc:
+                print(f"MODE6_PRODUCT_PROBE_FAILED {exc}", flush=True)
+
+    # Root variance cut, inherited by all mode-6 nodes.
+    variance_cut = getattr(self.acqf, "_mode6_variance_cut", None)
+
+    if (mode == 0 and opt_mode == 6 and variance_cut is not None):
+      z = self.X[:-1]
+      s = self.X[-1]
+      mu_expr = (self.b_obj2[:-1] @ z + self.c_obj2)
+      cons.append(variance_cut["tau"] * cp.square(s) <= mu_expr - variance_cut["rhs"])
+
     opt_tol = 1.e-8
     opt_rel_tol = 1.e-8
     for i in range(3):
@@ -1525,7 +2853,8 @@ class GPBoundComputationCommon:
             print("is not DCP")
             raise RuntimeError("LCB relaxation is not DCP")
 
-          acqf_L = prob.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, verbose=verbose, tol_gap_abs=opt_tol, tol_gap_rel=opt_rel_tol, max_iter=max_iters)
+          acqf_L = prob.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, verbose=verbose,
+                              tol_gap_abs=opt_tol, tol_gap_rel=opt_rel_tol, max_iter=max_iters, max_threads=1)
           #acqf_L = cp.Problem(cp.Minimize(self.obj2), cons).solve(solver=cp.SCS, verbose=verbose, eps_abs=opt_tol, max_iters=max_iters)
 
           if prob.status != cp.OPTIMAL:
@@ -1535,8 +2864,39 @@ class GPBoundComputationCommon:
             else:
               raise RuntimeError("LCB relaxation solver did not return an optimal solution")
 
+
+          # Selected pairwise variance strengthening.
+          if opt_mode == 6 and prob.status == cp.OPTIMAL:
+            acqf_L, prob = mode6_pairvar_resolve(self, prob, cons, l, u, zetavar, loss_shift_var, loss_offset,
+                                                 scale_shift, kscale, opt_tol, opt_rel_tol, max_iters,)
+            # Sampled inner-hull diagnostic.
+            # Enabled only on the disposable root worker.
+            innerhull_data = getattr(self, "_innerhull_probe_data", None)
+
+            if innerhull_data is not None:
+              self._innerhull_probe_result = (mode6_sampled_innerhull_probe(self, prob, innerhull_data))
+              # Return the original relaxation value.
+              # This worker is diagnostic-only.
+              return acqf_L, diagnostics_output
+            
+            mode6_fullmoment_probe(self, prob, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU,)
+
           if self.diagnostics and opt_mode==6:
             diagnostics_output = ""
+
+            if(mode == 0 and prob.status == cp.OPTIMAL and os.environ.get("HIOP_MODE6_RANKONE_PROBE", "0") == "1"):
+              limits = np.asarray(self.gpsurrogate.xlimits)
+              
+              is_root = (np.array_equal(l, limits[:, 0]) and np.array_equal(u, limits[:, 1]))
+              
+              if is_root:
+                try:
+                  print(
+                    stats_mode6_rankone(self, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, zetaL, zetaU,), flush=True)
+                  
+                except Exception as exc:
+                  print(f"MODE6_RANKONE_FAILED {exc}", flush=True)
+            
             if (self.kernel_spec == "pow_exp" and float(self.p) == 2.0):
               diagnostics_output = stats_common_se_point(owner=self, l=l, u=u, xvar=xvar, wvar=wvar, lamvar=lamvar)
             
@@ -1546,6 +2906,12 @@ class GPBoundComputationCommon:
             if ratio_stats is not None:
               diagnostics_output += f"Mode-6 ratio selection: {ratio_stats}\n"
               
+            if product_probe_L0 is not None:
+             L0 = product_probe_L0
+             L1 = float(prob.value)
+
+             print(f"MODE6_PRODUCT_PROBE ntrain={ntrain} ncons={product_probe_ncons} L0={L0:.12e} L1={L1:.12e} "
+                   f"improvement={L1-L0:.12e} " f"status={prob.status}", flush=True)
           if opt_mode in (5,6):
             assert mode == 0
             self.save_expsec_weights(cons, lamvar, lamL, lamU)
@@ -1575,6 +2941,39 @@ class GPBoundComputationCommon:
       return acqf_L, diagnostics_output
     else:
       return sig_U, diagnostics_output
+
+  def _lcb_box_fallback(self, kL, kU):
+    """
+    Solver-free LCB lower bound for (constant-trend) KRG.
+    Valid for all supported kernel families, but loose, used as a fallback.
+    """
+    kL = np.asarray(kL, dtype=float).ravel()
+    kU = np.asarray(kU, dtype=float).ravel()
+    C = np.asarray(self.C, dtype=float)
+    ones = np.ones(kL.size)
+    # Reference kernel vector
+    k0 = 0.5 * (kL + kU)
+    # Ordinary Kriging weights at the reference vector
+    v = linalg.cho_solve((C, True), ones)
+    w = linalg.cho_solve((C, True), k0)
+    w += ((1.0 - np.sum(w)) / np.sum(v)) * v
+    # Enforce the constant-trend constraint numerically
+    w /= np.sum(w)
+    # Minimum of w^T k over the kernel interval
+    kw = np.where(w >= 0.0, kL, kU)
+    
+    Ct_w = C.T @ w
+    quad = float(Ct_w @ Ct_w)
+    cross = float(w @ kw)
+    # Small numerical safety margin
+    pad = 1.e-12 * (1.0 + abs(quad) + 2.0 * np.sum(np.abs(w * kw)))
+    
+    var_U = float(self.sigma2) * max(0.0, 1.0 + quad - 2.0 * cross + pad)
+    mu_L, _ = self.mu_bounds(kL, kU)
+    lb = float(mu_L) - float(self.acqf.beta) * np.sqrt(var_U)
+    if not np.isfinite(lb):
+      return -np.inf
+    return lb
 
   def kernel_loss_bounds(self, l, u):
     """Direct bounds on q_i(x)=-log(k_i(x)) over [l,u]."""
@@ -1737,44 +3136,58 @@ class GPBoundComputationCommon:
 
   def compute_acqf_bounds(self, l, u, skip_LB=False, skip_UB=False):
     diagnostics_str = ""
+    self._last_lcb_bound_mode = None
     # kernel bounds
     kL, kU = self.ker_bounds(l, u)
     if self.kernel_spec == "pow_exp":
       assert self.p == 1.0 or self.p == 2.0, "not supporting p not equal to 1 or 2"
 
     self.expsec_weights = np.ones(np.asarray(self.gamma).size)
-      
-    failed_LB_opt = False
+
     if isinstance(self.acqf, LCBacquisition):
-      # opt_mode = 0 (previous baseline w ratio constraints)
-      # opt_mode = 1 (Convex relaxation w no ratio constraints on k and no affine constraints)
-      # opt_mode = 2 (Most recent relaxation w ratio constraints and affine constraints
-      opt_mode = self.opt_mode
-      
+      acqf_L = -np.inf
+
       if not skip_LB:
-        with warnings.catch_warnings():
-          warnings.simplefilter("ignore", category=UserWarning)
-          #
-          # Lower bound
-          #
-          acqf_L, d_str = self.LCB_LB(l, u, kL, kU, opt_mode=opt_mode)
-          diagnostics_str += f"{d_str}"
-        for i in range(self.opt_mode):
-          if not np.isfinite(acqf_L):
-            failed_LB_opt = True
-            print("Warning: was not able to determine lower-bound in previous mode ", opt_mode, "... switching", flush=True)
-            opt_mode -= 1
-            with warnings.catch_warnings():
-              warnings.simplefilter("ignore", category=UserWarning)
-              acqf_L, d_str = self.LCB_LB(l, u, kL, kU, opt_mode=opt_mode)
-              diagnostics_str += f"{d_str}"
-              print(f"finished in mode {opt_mode}!!!!!!!!!!!!!!!!!!")
+        if self.kernel_spec == "pow_exp":
+          if self.p == 2.0:
+            supported_modes = (6, 5, 4, 3, 2, 1, 0)
+          elif self.p == 1.0:
+            supported_modes = (6, 5, 2, 1, 0)
           else:
-            failed_LB_opt = False
-      else:
-        acqf_L = -np.inf 
-        failed_LB_opt = False
-    if not isinstance(self.acqf, LCBacquisition) or failed_LB_opt:
+            raise ValueError(f"Unsupported kernel power p={self.p}")
+        elif self.kernel_spec in ("matern32", "matern52"):
+          supported_modes = (6, 5)
+        else:
+          raise ValueError(f"Unsupported kernel {self.kernel_spec}")
+
+        if self.opt_mode not in supported_modes:
+          raise ValueError(f"Unsupported opt_mode={self.opt_mode} " f"for kernel={self.kernel_spec}")
+
+        for opt_mode in supported_modes:
+          if opt_mode > self.opt_mode:
+            continue
+          with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=UserWarning)
+
+            acqf_L, d_str = self.LCB_LB(l, u, kL, kU, opt_mode=opt_mode)
+            diagnostics_str += d_str
+
+          if np.isfinite(acqf_L):
+            self._last_lcb_bound_mode = opt_mode
+            break
+
+          print(f"WARNING: LCB relaxation mode {opt_mode} failed", flush=True)
+
+        if not np.isfinite(acqf_L):
+          acqf_L = self._lcb_box_fallback(kL, kU)
+          self._last_lcb_bound_mode = "analytical"
+          self.expsec_weights = np.ones(np.asarray(self.gamma).size)
+
+          diagnostics_str += "Analytical LCB fallback\n"
+
+          print(f"WARNING: Using analytical LCB bound {acqf_L:.8e}", flush=True)
+    
+    if not isinstance(self.acqf, LCBacquisition):
       # mean bounds
       mu_L, mu_U = self.mu_bounds(kL, kU)
       sig_L = self.sig_LB(kL, kU, l=l, u=u)
@@ -1902,6 +3315,28 @@ class GPBoundComputationCommon:
       min_arg = np.argmin(acqf_eval.flatten())
       acqf_U_x = x_points[min_arg]
       acqf_U = acqf_eval[min_arg]
+
+
+    cut_data = getattr(self.acqf, "_mode6_variance_cut", None)
+    if cut_data is not None and acqf_U_x is not None:
+      xx = np.atleast_2d(acqf_U_x)
+      mu_x = float(np.asarray(self.gpsurrogate.mean(xx)).ravel()[0])
+      var_x = float(np.asarray(self.gpsurrogate.variance(xx)).ravel()[0])
+      h_x = mu_x - cut_data["tau"] * var_x
+      violation = cut_data["rhs"] - h_x
+      tol = 1.e-8 * max(1.0, abs(cut_data["rhs"]), abs(h_x))
+      if violation > tol:
+        print(f"MODE6_CUT_WITNESS "
+              f"ntrain={len(self.gamma)} "
+              f"certified={int(cut_data['certified'])} "
+              f"violation={violation:.10e} "
+              f"h_x={h_x:.10e} "
+              f"rhs={cut_data['rhs']:.10e} "
+              f"lcb={float(np.asarray(acqf_U).ravel()[0]):.10e} "
+              f"x={np.asarray(acqf_U_x).tolist()}", flush=True)
+        if cut_data["certified"]:
+          raise RuntimeError("Certified variance cut contradicted by feasible point")
+
     if acqf_L > acqf_U:
       if abs(acqf_U - acqf_L) / abs(acqf_U) < 1.e-4:
         acqf_L = acqf_U - 1.e-8
@@ -2426,6 +3861,965 @@ def stats_lcb_relaxation_gap(owner, xvar, relaxation_value) -> str:
       + f"{type(exc).__name__}: {exc}\n"
     )
 
+def _sampled_lcb_variance_hull(mu, var_n, beta_sigma_f):
+  """
+  Compute the sampled second-moment LCB relaxation:
+
+      min  mu @ alpha
+           - beta_sigma_f * sqrt(var_n @ alpha)
+
+      s.t. alpha >= 0, sum(alpha) = 1.
+
+  var_n contains posterior variances normalized by sigma_f**2.
+
+  Uses the lower convex hull in (variance, mean) space.
+  Complexity: O(N log N).
+
+  Returns
+  -------
+  best : float
+      Optimal sampled relaxation value.
+  solve_gap : float
+      First-order bound on the numerical optimization gap.
+  nhull : int
+      Number of vertices of the lower convex hull.
+  """
+  mu = np.asarray(mu, dtype=float).ravel()
+  var_n = np.asarray(var_n, dtype=float).ravel()
+
+  # Sort by variance, breaking ties by increasing mean.
+  order = np.lexsort((mu, var_n))
+
+  # Construct the lower convex hull.
+  hull = []
+
+  for i in order:
+    x = float(var_n[i])
+    y = float(mu[i])
+
+    # For duplicate variances retain the smallest mean.
+    if hull and x == hull[-1][0]:
+      continue
+
+    while len(hull) >= 2:
+      x0, y0 = hull[-2]
+      x1, y1 = hull[-1]
+
+      cross = ((x1 - x0) * (y - y1) - (y1 - y0) * (x - x1))
+      if cross > 0.0:
+        break
+      hull.pop()
+
+    hull.append((x, y))
+
+  # Initialize with the best original sampled point.
+  values = mu - beta_sigma_f * np.sqrt(var_n)
+
+  i_best = int(np.argmin(values))
+  best = float(values[i_best])
+  best_var = float(var_n[i_best])
+
+  # Examine stationary points on lower-hull edges.
+  # All edge endpoints were already considered above.
+  for (v0, m0), (v1, m1) in zip(hull[:-1], hull[1:]):
+    dv = v1 - v0
+    if dv <= 0.0:
+      continue
+    slope = (m1 - m0) / dv
+
+    # For a nonpositive slope, the objective decreases
+    # along the edge, so there is no interior minimum.
+    if slope <= 0.0:
+      continue
+
+    sqrt_vstar = beta_sigma_f / (2.0 * slope)
+    # Check whether the stationary point is interior.
+    if not (np.sqrt(v0) < sqrt_vstar < np.sqrt(v1)):
+      continue
+
+    vstar = sqrt_vstar**2
+    t = (vstar - v0) / dv
+    # Evaluate a feasible convex combination.
+    vstar = (1.0 - t) * v0 + t * v1
+    mstar = (1.0 - t) * m0 + t * m1
+
+    value = mstar - beta_sigma_f * np.sqrt(vstar)
+
+    if value < best:
+      best = float(value)
+      best_var = float(vstar)
+
+  # First-order lower bound from a tangent to -sqrt(v).
+  # This independently checks the accuracy of the hull solve.
+  tangent_var = best_var
+
+  if tangent_var <= 0.0:
+    tangent_var = float(np.max(var_n))
+
+  if tangent_var > 0.0:
+    r = np.sqrt(tangent_var)
+    lower = float(np.min(mu - beta_sigma_f * var_n / (2.0 * r)) - 0.5 * beta_sigma_f * r)
+  else:
+    # All variances are zero.
+    lower = float(np.min(mu))
+
+  solve_gap = max(0.0, best - lower)
+  return best, solve_gap, len(hull), best_var
+
+def prepare_mode6_variance_cut(bnb, l, u):
+  """
+  Compute a root variance-cut candidate for the frozen GP.
+  Does not modify the GP or run the acquisition BnB.
+  """
+  t0 = time.perf_counter()
+
+  gp = bnb.gpsurrogate
+  beta = float(bnb.acqf.beta)
+  sigma2 = float(bnb.sigma2)
+
+  if beta <= 0.0 or sigma2 <= 0.0:
+    raise ValueError("Positive beta and sigma2 required")
+
+  m = int(os.environ.get("HIOP_MODE6_INNERHULL_LOG2", "14"))
+  seed = (42 if bnb.random_seed is None else int(bnb.random_seed))
+  sampler = qmc.Sobol(d=len(l), scramble=True, seed=seed)
+  Xs = qmc.scale(sampler.random_base2(m=m), l, u)
+
+  # Initial sample pool.
+  pools = [Xs, gp.training_x, np.atleast_2d(0.5 * (l + u)),]
+
+  # Add all box vertices for moderate dimensions.
+  max_vertex_dim = int(os.environ.get("HIOP_MODE6_INNERHULL_VERTEX_DIM", "12"))
+
+  if len(l) <= max_vertex_dim:
+    from itertools import product
+    bits = np.asarray(list(product([0.0, 1.0], repeat=len(l))))
+    Xvertices = l + bits * (u - l)
+    pools.append(Xvertices)
+
+  # Obtain the usual BnB root feasible point BEFORE
+  # constructing or activating the sampled cut.
+  if os.environ.get("HIOP_MODE6_INNERHULL_ROOT_UB", "1") == "1":
+    _, root_U, root_x, _ = bnb.compute_acqf_bounds(l, u, skip_LB=True)
+
+    if root_x is not None:
+      root_x = np.asarray(root_x).ravel()
+
+      if (np.all(np.isfinite(root_x)) and np.isfinite(root_U) and np.all(root_x >= l) and np.all(root_x <= u)):
+        pools.append(np.atleast_2d(root_x))
+        print(f"MODE6_CUT_ROOT_SEED boit={bnb.BOit+1} U={float(root_U):.10e}", flush=True)
+
+  X = np.vstack(pools)
+  #X = np.vstack([Xs, gp.training_x, np.atleast_2d(0.5 * (l + u)),])
+
+  valid = (np.all(np.isfinite(X), axis=1) & np.all(X >= l, axis=1) & np.all(X <= u, axis=1))
+
+  X = np.unique(X[valid], axis=0)
+
+  # Chunk predictions to limit temporary storage.
+  mu = np.concatenate([np.asarray(gp.mean(X[j:j+1024])).ravel() for j in range(0, len(X), 1024)])
+
+  var = np.concatenate([np.asarray(gp.variance(X[j:j+1024])).ravel() for j in range(0, len(X), 1024)])
+
+  if (not np.all(np.isfinite(mu)) or not np.all(np.isfinite(var)) or np.min(var) < -1.e-9 * sigma2):
+    raise FloatingPointError("Invalid GP predictions")
+
+  var = np.maximum(var, 0.0)
+  var_n = var / sigma2
+
+  L2, solve_gap, nhull, best_var_n = (_sampled_lcb_variance_hull(mu, var_n, beta * np.sqrt(sigma2)))
+
+  if best_var_n <= 1.e-14:
+    raise RuntimeError("Degenerate variance hull")
+
+  tau = beta / (2.0 * np.sqrt(sigma2 * best_var_n))
+  h = mu - tau * var
+  rhs_sample = float(np.min(h))
+  delta = float(os.environ.get("HIOP_MODE6_INNERHULL_DELTA_V", "0.0"))
+  if not np.isfinite(delta) or delta < 0.0:
+    raise ValueError("Invalid variance cut offset")
+
+  lcb = mu - beta * np.sqrt(var)
+  ibest = int(np.argmin(lcb))
+
+  return {"tau": tau, "rhs_sample": rhs_sample, "rhs": rhs_sample - delta,
+          "delta": delta, "L_KN_2_pre": L2, "solve_gap": solve_gap,
+          "U_sample": float(lcb[ibest]), "x_sample": X[ibest].copy(), "nsample": len(X),
+          "certified": False, "sample_time": time.perf_counter() - t0}
+
+def certify_mode6_variance_cut(bnb, l, u, data):
+  """
+  Budget-limited auxiliary BnB for
+
+      min_x mu(x) - tau * variance(x).
+
+  Maintains a complete spatial partition.
+  Uses analytical lower bounds obtained from
+  supporting inequalities of the convex quadratic.
+  """
+  from scipy.optimize import minimize
+  t0 = time.perf_counter()
+  data = dict(data)
+  tau = float(data["tau"])
+  rhs_target = float(data["rhs"])
+  rhs_sample = float(data["rhs_sample"])
+  sm = bnb.gpsurrogate.surrogatesmt
+
+  if sm.options["poly"] != "constant":
+    raise NotImplementedError("Constant trend required")
+
+  if "is_ri" in sm.options and sm.options["is_ri"]:
+    raise NotImplementedError("Reinterpolating GP not supported")
+
+  max_nodes = int(os.environ.get("HIOP_MODE6_INNERHULL_CERT_NODES", "1000"))
+  max_time = float(os.environ.get("HIOP_MODE6_INNERHULL_CERT_TIME", "10.0"))
+  qp_iters = int(os.environ.get("HIOP_MODE6_INNERHULL_CERT_QP_ITERS", "30"))
+  if max_nodes < 1 or max_time <= 0 or qp_iters < 0:
+    raise ValueError("Invalid certification budget")
+
+  C = np.asarray(bnb.C, dtype=float)
+  sigma2 = float(bnb.sigma2)
+
+  gamma = (float(bnb.y_std) * np.asarray(bnb.gamma).ravel())
+  mu0 = float(bnb.y_mean + bnb.y_std * bnb.beta0)
+  a = tau * sigma2
+  ones = np.ones(len(gamma))
+  v = linalg.cho_solve((C, True), ones)
+  denom = float(np.sum(v))
+
+  if not np.isfinite(denom) or denom <= 0.0:
+    raise FloatingPointError("Invalid kriging system")
+
+  # --------------------------------------------------
+  # Ordinary kriging weights at any reference k.
+  # --------------------------------------------------
+
+  def kriging_weights(k):
+    w = linalg.cho_solve((C, True), k)
+    w += ((1.0 - np.sum(w)) / denom) * v
+    # Enforce the constant-trend constraint.
+    w[-1] = 1.0 - np.sum(w[:-1])
+    return w
+
+  def affine_support(k):
+    w = kriging_weights(k)
+    Ctw = C.T @ w
+    quad = float(Ctw @ Ctw)
+    const = mu0 - a * (1.0 + quad)
+    grad = gamma + 2.0 * a * w
+    return const, grad, quad
+
+  # Value and gradient of convex quadratic h(k).
+  def fg(k):
+    const, grad, _ = affine_support(k)
+    return float(const + grad @ k), grad
+
+  # --------------------------------------------------
+  # Validate scaling against an actual GP prediction.
+  # --------------------------------------------------
+
+  xtest = data["x_sample"]
+  kl_test, ku_test = bnb.ker_bounds(xtest, xtest)
+  h_test, _ = fg(0.5 * (kl_test + ku_test))
+
+  gp = bnb.gpsurrogate
+  mu_test = float(np.asarray(gp.mean(np.atleast_2d(xtest))).ravel()[0])
+  var_test = float(np.asarray(gp.variance(np.atleast_2d(xtest))).ravel()[0])
+  h_ref = mu_test - tau * var_test
+  if not np.isclose(h_test, h_ref, rtol=1.e-6, atol=1.e-8):
+    raise RuntimeError("Auxiliary objective does not match GP")
+
+  # --------------------------------------------------
+  # Valid lower bound over a spatial box.
+  # --------------------------------------------------
+
+  def lower_bound(lo, hi):
+
+    kL, kU = bnb.ker_bounds(lo, hi)
+
+    kL = np.asarray(kL).ravel()
+    kU = np.asarray(kU).ravel()
+    k0 = 0.5 * (kL + kU)
+    # Approximately optimize the convex quadratic
+    # over the componentwise kernel box.
+    if qp_iters > 0:
+      opt = minimize(fg, k0, jac=True, method="L-BFGS-B", bounds=list(zip(kL, kU)),
+                     options={"maxiter": qp_iters, "ftol": 1.e-10, "gtol": 1.e-8,},)
+      if (opt.x is not None and np.all(np.isfinite(opt.x))):
+        k0 = np.clip(opt.x, kL, kU)
+
+    # Do NOT use opt.fun as a certified lower bound.
+    # Construct a supporting inequality instead.
+    const, grad, quad = affine_support(k0)
+    kext = np.where(grad >= 0.0, kL, kU)
+    lb = float(const + grad @ kext)
+    pad = 1.e-10 * (1.0 + abs(mu0) + a * (1.0 + quad) + np.sum(np.abs(grad * kext)))
+    lb -= pad
+
+    if not np.isfinite(lb):
+      raise FloatingPointError("Nonfinite auxiliary lower bound")
+    return lb
+
+  # --------------------------------------------------
+  # Independent best-bound spatial BnB.
+  # --------------------------------------------------
+
+  serial = count()
+  heap = []
+  root_lb = lower_bound(l, u)
+  heapq.heappush(heap, (root_lb, next(serial), l.copy(), u.copy()))
+  nodes = 1
+
+  widths = np.maximum(u - l, np.finfo(float).tiny)
+  while nodes + 2 <= max_nodes:
+
+    if time.perf_counter() - t0 >= max_time:
+      break
+
+    # Target has been certified over every leaf.
+    if heap[0][0] >= rhs_target:
+      break
+
+    lb_parent, _, lo, hi = heapq.heappop(heap)
+
+    # Largest relative box width.
+    j = int(np.argmax((hi - lo) / widths))
+    mid = 0.5 * (lo[j] + hi[j])
+
+    if mid <= lo[j] or mid >= hi[j]:
+      heapq.heappush(heap, (lb_parent, next(serial), lo, hi))
+      break
+
+    hi1 = hi.copy()
+    hi1[j] = mid
+
+    lo2 = lo.copy()
+    lo2[j] = mid
+    lb1 = max(lb_parent, lower_bound(lo, hi1))
+    lb2 = max(lb_parent, lower_bound(lo2, hi))
+    heapq.heappush(heap, (lb1, next(serial), lo.copy(), hi1))
+    heapq.heappush(heap, (lb2, next(serial), lo2, hi.copy()))
+
+    nodes += 2
+
+  # All leaves together still cover the root box.
+  global_lb = float(heap[0][0])
+  tol = 1.e-7 * max(1.0, abs(rhs_sample))
+  if global_lb > rhs_sample + tol:
+    raise RuntimeError("Auxiliary lower bound exceeds sampled upper bound")
+
+  reached_target = global_lb >= rhs_target
+
+  # If the requested target was not certified,
+  # use the weaker, actually established lower bound.
+  data["rhs"] = min(rhs_target, global_lb)
+
+  data["certified"] = True
+  data["cert_time"] = time.perf_counter() - t0
+  data["cert_nodes"] = nodes
+  data["cert_root_lb"] = root_lb
+  data["cert_global_lb"] = global_lb
+  data["cert_target_met"] = reached_target
+
+  print(f"MODE6_CUT_CERT "
+        f"boit={bnb.BOit+1} "
+        f"tau={tau:.10e} "
+        f"root_lb={root_lb:.10e} "
+        f"global_lb={global_lb:.10e} "
+        f"rhs_sample={rhs_sample:.10e} "
+        f"rhs_target={rhs_target:.10e} "
+        f"rhs_used={data['rhs']:.10e} "
+        f"delta_eff={rhs_sample-data['rhs']:.10e} "
+        f"target_met={int(reached_target)} "
+        f"nodes={nodes} "
+        f"time={data['cert_time']:.6f}", flush=True)
+
+  return data
+
+def stats_root_lcb_hull(bnb, root_info=None, sobol_log2=10, max_candidates=256):
+  """
+  Root-level attribution of the LCB relaxation gap.
+
+  root_info:
+      (root lower bound, effective relaxation mode), if available.
+      Otherwise compute a fresh root bound.
+
+  L_KN is evaluated at a feasible simplex point and is therefore
+  an upper estimate of the ideal sampled-kernel-hull minimum.
+
+  Diagnostic only: does not modify the BnB partition or incumbent.
+  """
+  started = time.perf_counter()
+
+  record = {
+    "boit": int(bnb.BOit) + 1,
+    "kernel": bnb.kernel_spec,
+    "power": getattr(bnb, "p", np.nan),
+    "ntrain": len(bnb.gamma),
+    "ndim": bnb.gpsurrogate.ndim,
+    "mode_requested": bnb.opt_mode,
+    "root_mode": "unknown",
+    "root_source": "unknown",
+    "L_rel": np.nan,
+    "L_KN": np.nan,
+    "L_bnb": float(bnb.LLB),
+    "U_bnb": float(bnb.LUB),
+    "U_sample": np.nan,
+    "U_ref": np.nan,
+    "bnb_gap": float(bnb.LUB - bnb.LLB),
+    "root_gap_lb": np.nan,
+    "root_gap_ub": np.nan,
+    "kernel_gap_ub": np.nan,
+    "joint_gap_lb": np.nan,
+    "R_K": np.nan,
+    "joint_fraction_lb": np.nan,
+    "sampled_gap": np.nan,
+    "sampled_solve_gap": np.nan,
+    "empirical_joint_gap": np.nan,
+    "jensen_quad": np.nan,
+    "jensen_sqrt": np.nan,
+    "jensen_total": np.nan,
+    "nsobol": 0,
+    "nsample": 0,
+    "alpha_nnz": 0,
+    "solver_status": "not_run",
+    "bnb_certified": int(bnb.certified),
+    "bnb_nodes": int(bnb.num_branches),
+    "bnb_stop": str(bnb.stop_reason),
+    "interpretation": "unavailable",
+    "L_KN_2": np.nan,
+    "sampled_quad_gap": np.nan,
+    "sampled_sqrt_gap": np.nan,
+    "sampled_quad_fraction": np.nan,
+    "sampled_sqrt_fraction": np.nan,
+    "sampled_2_solve_gap": np.nan,
+    "sampled_2_nhull": 0,
+    "sqrt_gap_lb": np.nan,
+    "moment_interpretation": "unavailable"}
+
+  try:
+    if not isinstance(bnb.acqf, LCBacquisition):
+      raise TypeError("Diagnostic requires LCB acquisition")
+
+    gp = bnb.gpsurrogate
+    sm = gp.surrogatesmt
+    par = sm.optimal_par
+    beta = float(bnb.acqf.beta)
+
+    l = np.asarray(gp.xlimits[:, 0], dtype=float)
+    u = np.asarray(gp.xlimits[:, 1], dtype=float)
+
+    # -----------------------------------------------------------
+    # 1. Obtain the current model's actual root relaxation bound.
+    # -----------------------------------------------------------
+    if root_info is not None:
+      L_rel, root_mode = root_info
+      record["root_source"] = "cold_start"
+    else:
+      # Warm-started BnB does not necessarily solve the root.
+      # Use an independent wrapper so the diagnostic does not
+      # overwrite BnB's relaxation state or branching weights.
+      root_worker = branching_wrapper(bnb.acqf, opt_mode=bnb.opt_mode,
+                                      nearest_neighbor_pairs=bnb.nearest_neighbor_pairs,
+                                      pairs_dist=bnb.pairs_dist, random_seed=bnb.random_seed,
+                                      diagnostics=False)
+
+      L_rel, _, _, _ = root_worker.compute_acqf_bounds(l, u, skip_UB=True)
+
+      root_mode = root_worker._last_lcb_bound_mode
+      record["root_source"] = "recomputed"
+
+    record["L_rel"] = float(L_rel)
+    record["root_mode"] = root_mode
+
+    # -----------------------------------------------------------
+    # 2. Construct the spatial sample set.
+    # -----------------------------------------------------------
+    seed = 42 if bnb.random_seed is None else int(bnb.random_seed)
+
+    sampler = qmc.Sobol(d=l.size, scramble=True, seed=seed)
+    X_sobol = qmc.scale(sampler.random_base2(m=sobol_log2), l, u)
+    record["nsobol"] = len(X_sobol)
+
+    parts = [X_sobol, np.asarray(gp.training_x, dtype=float), np.atleast_2d(0.5 * (l + u)),]
+
+    # Always include the BnB incumbent.
+    incumbent = bnb.leaf_partition.incumbent_x
+    if incumbent is not None:
+      parts.append(np.atleast_2d(incumbent))
+
+    # Add the best candidates from the final leaf partition,
+    # including closed/pruned leaves.
+    nodes = [node for node in bnb.leaf_partition.leaves.values() if node.aq_U_x is not None and np.isfinite(node.aq_U)]
+
+    nodes.sort(key=lambda node: float(node.aq_U))
+
+    if nodes and max_candidates > 0:
+      candidates = np.asarray([node.aq_U_x for node in nodes], dtype=float)
+      # Remove exact duplicates while preserving LCB ordering.
+      _, idx = np.unique(candidates, axis=0, return_index=True)
+      idx = np.sort(idx)[:max_candidates]
+      parts.append(candidates[idx])
+
+      
+    X = np.vstack(parts)
+   
+    
+    # Only genuine spatial points within the root box are allowed.
+    valid = (np.all(np.isfinite(X), axis=1) & np.all(X >= l, axis=1) & np.all(X <= u, axis=1))
+
+    X = np.unique(X[valid], axis=0)
+    N = len(X)
+
+    if N == 0:
+      raise RuntimeError("Empty diagnostic sample set")
+
+    record["nsample"] = N
+
+    # -----------------------------------------------------------
+    # 3. Obtain exact GP quantities and whitened kernel vectors.
+    # -----------------------------------------------------------
+    gp = bnb.gpsurrogate
+    sm = gp.surrogatesmt
+    par = sm.optimal_par
+
+    if sm.options["poly"] != "constant":
+      raise NotImplementedError("Constant GP trend required")
+
+    if "is_ri" in sm.options and sm.options["is_ri"]:
+      raise NotImplementedError("Reinterpolating GP not supported")
+
+    sigma2 = float(np.asarray(par["sigma2"]).reshape(-1)[0])
+
+    if not np.isfinite(sigma2) or sigma2 <= 0.0:
+      raise FloatingPointError("Invalid GP process variance")
+
+    sigma_f = np.sqrt(sigma2)
+
+    # Normalize spatial points using the SMT normalization.
+    Xc = np.asarray(bnb.Xc, dtype=float)
+    Z = (X - np.asarray(bnb.X_offset, dtype=float).ravel()) / np.asarray(bnb.X_scale, dtype=float).ravel()
+    theta = np.broadcast_to(np.asarray(bnb.theta, dtype=float).ravel(), (X.shape[1],))
+
+    # K[:,r] = k(Xtrain, X[r]).
+    # All four supported product-form kernels.
+    logK = np.zeros((len(Xc), N), dtype=float)
+
+    for j, th in enumerate(theta):
+      dist = np.abs(Xc[:, j, None] - Z[None, :, j])
+
+      if bnb.kernel_spec == "pow_exp":
+        logK -= th * dist**float(bnb.p)
+
+      elif bnb.kernel_spec == "matern32":
+        t = np.sqrt(3.0) * th * dist
+        logK += np.log1p(t) - t
+
+      elif bnb.kernel_spec == "matern52":
+        t = np.sqrt(5.0) * th * dist
+        logK += np.log1p(t + t*t/3.0) - t
+
+      else:
+        raise NotImplementedError(bnb.kernel_spec)
+
+    K = np.exp(logK)
+
+    # Whitened kernel vectors.
+    C = np.asarray(par["C"], dtype=float)
+    Q = np.asarray(par["Q"], dtype=float)
+
+    W = linalg.solve_triangular(C, K, lower=True)
+
+    if not np.allclose(
+        Q.T @ Q, np.eye(Q.shape[1]),
+        rtol=1.e-8, atol=1.e-8):
+      raise RuntimeError("Nonorthogonal SMT Q factor")
+
+    # Project onto the orthogonal complement of the drift.
+    V = W - Q @ (Q.T @ W)
+
+    # Obtain GP predictions directly through the GP interface.
+    mu = np.asarray(gp.mean(X), dtype=float).ravel()
+    var = np.asarray(gp.variance(X), dtype=float).ravel()
+
+    if not np.all(np.isfinite(mu)):
+      raise FloatingPointError("Nonfinite GP mean")
+
+    if not np.all(np.isfinite(var)):
+      raise FloatingPointError("Nonfinite GP variance")
+
+    var_n = var / sigma2
+
+    if np.min(var_n) < -1.e-9:
+      raise FloatingPointError("Negative GP variance")
+
+    var_n = np.maximum(var_n, 0.0)
+
+    # Verify that the manually constructed kernel matrix
+    # reproduces SMT's posterior mean.
+    mu_check = bnb.y_mean + bnb.y_std * (bnb.beta0 + bnb.gamma @ K)
+    record["mean_formula_error"] = float(np.max(np.abs(mu_check - mu)))
+
+    if not np.allclose(
+        mu_check, mu, rtol=1.e-6, atol=1.e-8):
+      raise RuntimeError("Diagnostic mean mismatch")
+
+    # Verify the exact SMT posterior variance formula.
+    H = linalg.solve_triangular(par["G"].T, par["Ft"].T @ W - np.ones((1, N)), lower=True)
+    var_check_n = (1.0 - np.sum(W**2, axis=0) + np.sum(H**2, axis=0))
+    record["variance_formula_error"] = float(sigma2 * np.max(np.abs(var_check_n - var_n)))
+
+    if not np.allclose(var_check_n, var_n, rtol=1.e-6, atol=1.e-9):
+      raise RuntimeError("Diagnostic variance mismatch")
+
+    sig = sigma_f * np.sqrt(var_n)
+
+    sample_lcb = mu - beta * sig
+    i_best = int(np.argmin(sample_lcb))
+    U_sample = float(sample_lcb[i_best])
+
+    record["U_sample"] = U_sample
+    # q(k_bar)/sigma2 = h^T alpha - ||V alpha||^2
+    h = var_n + np.sum(V**2, axis=0)
+    # -----------------------------------------------------------
+    # 4. Solve the sampled kernel-only convexification.
+    # -----------------------------------------------------------
+    alpha = cp.Variable(N, nonneg=True)
+    v = cp.Variable(V.shape[0])
+    s = cp.Variable(nonneg=True)
+
+    # s is normalized by sigma_f.
+    constraints = [cp.sum(alpha) == 1.0,
+                   v == V @ alpha,
+                   cp.sum_squares(v) + cp.square(s) <= h @ alpha,]
+
+    objective = cp.Minimize(mu @ alpha - beta * sigma_f * s)
+
+    problem = cp.Problem(objective, constraints)
+
+    problem.solve(solver=cp.CLARABEL, verbose=False, tol_gap_abs=1.e-8,
+                  tol_gap_rel=1.e-8, tol_feas=1.e-8, max_iter=300, max_threads=1,)
+
+    record["solver_status"] = str(problem.status)
+
+    if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+      raise RuntimeError("Sampled kernel hull solve failed")
+
+    if alpha.value is None:
+      raise RuntimeError("Missing sampled hull primal solution")
+
+    # -----------------------------------------------------------
+    # 5. Repair the simplex point and reevaluate the objective.
+    # -----------------------------------------------------------
+    a = np.asarray(alpha.value, dtype=float).ravel()
+    if not np.all(np.isfinite(a)):
+      raise FloatingPointError("Invalid simplex solution")
+
+    a = np.maximum(a, 0.0)
+    if a.sum() <= 0.0:
+      raise RuntimeError("Invalid simplex weights")
+
+    a /= a.sum()
+
+    def evaluate_alpha(a):
+      vbar = V @ a
+
+      # Stable evaluation using the variance-of-mixture identity.
+      mixing = float(np.sum(a * np.sum((V - vbar[:, None])**2, axis=0)))
+
+      qbar_n = float(a @ var_n) + mixing
+
+      sbar = sigma_f * np.sqrt(max(0.0, qbar_n))
+      value = float(mu @ a - beta * sbar)
+
+      return value, sbar, qbar_n, vbar
+
+    L_KN, sbar, qbar_n, vbar = evaluate_alpha(a)
+
+    # Every sampled spatial point is itself a feasible simplex
+    # vertex. Never retain a worse hull objective.
+    if L_KN > U_sample:
+      a = np.zeros(N)
+      a[i_best] = 1.0
+      L_KN, sbar, qbar_n, vbar = evaluate_alpha(a)
+
+    record["L_KN"] = L_KN
+    record["alpha_nnz"] = int(np.count_nonzero(a > 1.e-8))
+
+    # Optional first-order optimality diagnostic for the sampled
+    # convex problem. This bounds its remaining optimization gap,
+    # not the sampling error relative to the exact kernel hull.
+    if qbar_n > 1.e-14:
+      grad = (mu - beta * sigma_f * (h - 2.0 * (V.T @ vbar)) / (2.0 * np.sqrt(qbar_n)))
+      record["sampled_solve_gap"] = max(0.0, float(a @ grad - np.min(grad)))
+
+    # -----------------------------------------------------------
+    # 6. Decompose the Jensen gap at the sampled-hull solution.
+    # -----------------------------------------------------------
+    E_sigma = float(a @ sig)
+    sqrt_E_var = sigma_f * np.sqrt(float(a @ var_n))
+
+    record["jensen_quad"] = beta * (sbar - sqrt_E_var)
+    record["jensen_sqrt"] = beta * (sqrt_E_var - E_sigma)
+    record["jensen_total"] = beta * (sbar - E_sigma)
+    # -----------------------------------------------------------
+    # 6b. Optimal-value decomposition of sampled joint hull gap.
+    # -----------------------------------------------------------
+    L_KN_2, solve_gap_2, nhull, best_var_n = _sampled_lcb_variance_hull(mu, var_n, beta * sigma_f)
+
+    record["L_KN_2"] = L_KN_2
+    record["sampled_2_solve_gap"] = solve_gap_2
+    record["sampled_2_nhull"] = nhull
+
+
+    # -----------------------------------------------------------
+    # Objective-specific sampled inner-hull cut experiment.
+    # Diagnostic only: no certified bounds are modified.
+    # -----------------------------------------------------------
+    if (bnb.opt_mode == 6 and os.environ.get("HIOP_MODE6_INNERHULL_PROBE", "0") == "1"):
+      try:
+        if qbar_n <= 1.e-14:
+          raise RuntimeError("Degenerate kernel hull variance")
+        if best_var_n <= 1.e-14:
+          raise RuntimeError("Degenerate second-moment hull variance")
+
+        # -------------------------------------------------------
+        # 1. Kernel cut.
+        # -------------------------------------------------------
+
+        # Optimal whitened kernel vector of L_KN.
+        zbar = W @ a
+        # Gradient of normalized posterior variance.
+        grad_q = (bnb.A_obj @ zbar + np.asarray(bnb.b_obj).ravel())
+        # Gradient of the physical posterior mean.
+        grad_mu = np.asarray(bnb.b_obj2[:-1]).ravel()
+        # Gradient of the lifted LCB objective.
+        g_z = (grad_mu - beta * sigma_f / (2.0 * np.sqrt(qbar_n)) * grad_q)
+        # Sampled supporting value.
+        rhsK_sample = float(np.min(g_z @ W))
+
+        # -------------------------------------------------------
+        # 2. Joint kernel-variance cut.
+        # -------------------------------------------------------
+        # Convert normalized variance to physical variance.
+        best_var = sigma2 * best_var_n
+        tau = beta / (2.0 * np.sqrt(best_var))
+        var_phys = sigma2 * var_n
+        rhsV_sample = float(np.min(mu - tau * var_phys))
+
+        # -------------------------------------------------------
+        # 3. Optional offsets for sensitivity experiments.
+        # Zero by default: use the sampled RHS exactly.
+        # -------------------------------------------------------
+        deltaK = float(os.environ.get("HIOP_MODE6_INNERHULL_DELTA_K", "0.0"))
+        deltaV = float(os.environ.get("HIOP_MODE6_INNERHULL_DELTA_V", "0.0"))
+        if (not np.all(np.isfinite([deltaK, deltaV])) or min(deltaK, deltaV) < 0.0):
+          raise ValueError("Invalid inner-hull offsets")
+
+        rhsK = rhsK_sample - deltaK
+        rhsV = rhsV_sample - deltaV
+
+        data = {"g_z": g_z, "tau": tau, "rhsK": rhsK, "rhsV": rhsV,}
+
+        # -------------------------------------------------------
+        # 4. Independent root worker for the same frozen GP.
+        # -------------------------------------------------------
+        probe_worker = branching_wrapper(bnb.acqf, opt_mode=6,
+                                         nearest_neighbor_pairs=(bnb.nearest_neighbor_pairs),
+                                         pairs_dist=bnb.pairs_dist, random_seed=bnb.random_seed, diagnostics=False,)
+
+        probe_worker._innerhull_probe_data = data
+        probe_worker.compute_acqf_bounds(l, u, skip_UB=True)
+        result = getattr(probe_worker, "_innerhull_probe_result", None)
+
+        if result is None:
+          raise RuntimeError("Mode-6 inner-hull probe did not execute")
+
+        # -------------------------------------------------------
+        # 5. Analytical predictions for the strengthened bounds.
+        # -------------------------------------------------------
+        DK = float(L_KN + rhsK - g_z @ zbar)
+        DV = float(rhsV - beta**2 / (4.0 * tau))
+
+        L0 = result["L0"]
+        LK = result["LK"]
+        LV = result["LV"]
+        LKV = result["LKV"]
+
+        gapK = L_KN - L0
+        gapKV = L_KN_2 - L0
+
+        recoverK = ((LK - L0) / gapK if gapK > 1.e-8 else np.nan)
+        recoverV = ((LV - L0) / gapKV if gapKV > 1.e-8 else np.nan)
+
+        # -------------------------------------------------------
+        # 6. Logging.
+        # -------------------------------------------------------
+
+        print(
+            f"MODE6_INNERHULL "
+            f"boit={int(bnb.BOit)+1} "
+            f"ntrain={len(bnb.gamma)} "
+            f"nsample={N} "
+            f"L0={L0:.10e} "
+            f"LK={LK:.10e} "
+            f"LV={LV:.10e} "
+            f"LKV={LKV:.10e} "
+            f"L_KN={L_KN:.10e} "
+            f"L_KN_2={L_KN_2:.10e} "
+            f"DK={DK:.10e} "
+            f"DV={DV:.10e} "
+            f"gainK={result['gainK']:.10e} "
+            f"gainV={result['gainV']:.10e} "
+            f"gainKV={result['gainKV']:.10e} "
+            f"recoverK={recoverK:.8e} "
+            f"recoverV={recoverV:.8e} "
+            f"violK={result['violK']:.8e} "
+            f"violV={result['violV']:.8e} "
+            f"deltaK={deltaK:.8e} "
+            f"deltaV={deltaV:.8e} "
+            f"tau={tau:.8e} "
+            f"statusK={result['statusK']} "
+            f"statusV={result['statusV']} "
+            f"statusKV={result['statusKV']} "
+            f"timeK={result['timeK']:.6e} "
+            f"timeV={result['timeV']:.6e} "
+            f"timeKV={result['timeKV']:.6e}",
+            flush=True
+        )
+
+      except Exception as exc:
+        print(f"MODE6_INNERHULL_FAILED " f"boit={int(bnb.BOit)+1} " f"error={type(exc).__name__}:{exc}", flush=True)
+
+    
+    # Optimal-value improvements from convexifying the quadratic
+    # variance and subsequently the square root.
+    delta_quad = L_KN_2 - L_KN
+    delta_sqrt = U_sample - L_KN_2
+    delta_total = U_sample - L_KN
+
+    record["sampled_quad_gap"] = delta_quad
+    record["sampled_sqrt_gap"] = delta_sqrt
+
+    # Numerical tolerance for interpreting the decomposition.
+    moment_scale = max(1.0, abs(L_KN), abs(L_KN_2), abs(U_sample),)
+    moment_tol = max(1.e-8 * moment_scale, float(record["sampled_solve_gap"]) if np.isfinite(record["sampled_solve_gap"]) else 0.0, solve_gap_2,)
+
+    # Expected ordering:
+    #     L_KN <= L_KN_2 <= U_sample.
+    if(delta_quad < -moment_tol or delta_sqrt < -moment_tol):
+      record["moment_interpretation"] = ("inconsistent_moment_bounds")
+
+    elif delta_total <= moment_tol:
+      record["moment_interpretation"] = ("sampled_joint_gap_small")
+
+    else:
+      quad_fraction = float(np.clip(delta_quad / delta_total, 0.0, 1.0))
+      sqrt_fraction = 1.0 - quad_fraction
+
+      record["sampled_quad_fraction"] = quad_fraction
+      record["sampled_sqrt_fraction"] = sqrt_fraction
+
+      if quad_fraction >= 0.75:
+        record["moment_interpretation"] = ("quadratic_convexification_dominates")
+      elif sqrt_fraction >= 0.75:
+        record["moment_interpretation"] = ("sqrt_convexification_dominates")
+      elif quad_fraction >= 0.50:
+        record["moment_interpretation"] = ("both_quadratic_larger")
+      else:
+        record["moment_interpretation"] = ("both_sqrt_larger")
+
+    # Lower bound on the full-domain gap remaining even
+    # after ideal second-moment convexification.
+    L_bnb = float(record["L_bnb"])
+
+    if np.isfinite(L_bnb):
+      record["sqrt_gap_lb"] = max(0.0, L_bnb - L_KN_2)
+    # -----------------------------------------------------------
+    # 7. Attribute the root relaxation gap.
+    # -----------------------------------------------------------
+    L_rel = record["L_rel"]
+    L_bnb = record["L_bnb"]
+    U_bnb = record["U_bnb"]
+
+    # The diagnostic samples can occasionally improve the best
+    # known upper bound. Do not feed this back into BnB.
+    U_ref = min(U_sample, U_bnb)
+    record["U_ref"] = U_ref
+
+    if not np.all(np.isfinite([L_rel, L_bnb, L_KN, U_ref])):
+      raise FloatingPointError("Nonfinite diagnostic bounds")
+
+    scale = max(1.0, abs(L_rel), abs(L_bnb), abs(L_KN), abs(U_ref))
+
+    tol = 1.e-6 * scale
+    record["numerical_tol"] = tol
+
+    record["root_gap_lb"] = max(0.0, L_bnb - L_rel)
+    record["root_gap_ub"] = max(0.0, U_ref - L_rel)
+
+    record["sampled_gap"] = max(0.0, U_sample - L_KN)
+    record["empirical_joint_gap"] = max(0.0, U_ref - L_KN)
+
+    # Detect unexpected violations of theoretical bound ordering.
+    if (L_KN < L_rel - tol or L_bnb > U_ref + tol or L_rel > U_ref + tol):
+      record["interpretation"] = "inconsistent_bounds"
+
+    else:
+      kernel_gap_ub = max(0.0, L_KN - L_rel)
+      joint_gap_lb = max(0.0, L_bnb - L_KN)
+
+      record["kernel_gap_ub"] = kernel_gap_ub
+      record["joint_gap_lb"] = joint_gap_lb
+
+      denominator = L_bnb - L_rel
+
+      if denominator > tol:
+        R_K = kernel_gap_ub / denominator
+
+        record["R_K"] = R_K
+        record["joint_fraction_lb"] = max(0.0, 1.0 - R_K)
+
+      # Use the existing BnB tolerances to identify small
+      # absolute root gaps.
+      root_tol = max(tol, bnb.epsilon_gap, bnb.epsilon_rel_gap * scale,)
+
+      if record["root_gap_ub"] <= root_tol:
+        interpretation = "root_gap_small"
+
+      elif denominator <= tol:
+        interpretation = "inconclusive_no_root_progress"
+
+      elif joint_gap_lb > tol:
+        if record["R_K"] <= 0.25:
+          interpretation = "joint_convexification_dominates"
+        elif record["R_K"] <= 0.50:
+          interpretation = "joint_convexification_major"
+        else:
+          interpretation = "positive_joint_gap"
+
+      else:
+        interpretation = "inconclusive_large_R_K"
+
+      record["interpretation"] = interpretation
+
+  except Exception as exc:
+    record["interpretation"] = "diagnostic_failed"
+    record["error_type"] = type(exc).__name__
+    record["error"] = "_".join(str(exc).split())
+
+  record["diagnostic_wall_s"] = time.perf_counter() - started
+
+  # Single line, easy to grep and parse.
+  def format_value(value):
+    if isinstance(value, (float, np.floating)):
+      return f"{value:.10e}"
+    return str(value)
+
+  return "LCB_HULL_DIAG " + " ".join(f"{key}={format_value(value)}" for key, value in record.items())
+
+
+
 class BnBAlgorithm(GPBoundComputationCommon, BnBAlgorithmBase):
   _convex_relaxation_verbose = True
   def __init__(self, acqf, options = {}, BOit=0):
@@ -2638,6 +5032,29 @@ class BnBAlgorithm(GPBoundComputationCommon, BnBAlgorithmBase):
         self._batch_candidates[tuple(x)] = x.copy()
 
   def select_batch_condvar(self, q, *, delta=None, noise_variance=0.0, duplicate_tol=1.e-8,
+                           variance_rtol=1.e-10, exclude_training=True, is_feasible=None,
+                           exclude_points=None, require_full=False):
+    """Select a CV batch from BnB-generated candidates."""
+    store = self.leaf_partition
+    if store.inflight:
+      raise RuntimeError("Finish/drain BnB before selecting the BO batch")
+    if store.incumbent_x is None:
+      raise RuntimeError("BnB has no feasible incumbent")
+
+    # Incumbent first.
+    points = [np.asarray(store.incumbent_x, dtype=float).reshape(-1)]
+    # Include candidates collected during the search.
+    points += list(getattr(self, "_batch_candidates", {}).values())
+    # Include all final leaves, including closed/pruned leaves.
+    points += [np.asarray(n.aq_U_x, dtype=float).reshape(-1) for n in store.leaves.values() if n.aq_U_x is not None and np.isfinite(n.aq_U)]
+
+    return select_cv_batch(self.acqf, np.vstack(points), q, lower_bound=float(store.global_lower_bound()),
+                           incumbent_first=True, delta=delta, noise_variance=noise_variance,
+                           duplicate_tol=duplicate_tol, variance_rtol=variance_rtol,
+                           exclude_training=exclude_training, is_feasible=is_feasible, exclude_points=exclude_points,
+                           require_full=require_full)
+  
+  def select_batch_condvar_old(self, q, *, delta=None, noise_variance=0.0, duplicate_tol=1.e-8,
                            variance_rtol=1.e-10, exclude_training=True, is_feasible=None,
                            exclude_points=None, require_full=False):
     """Return (X_batch, diagnostics) after a completed LCB BnB search.
