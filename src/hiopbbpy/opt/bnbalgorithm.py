@@ -2817,6 +2817,15 @@ class GPBoundComputationCommon:
               except Exception as exc:
                 print(f"MODE6_PRODUCT_PROBE_FAILED {exc}", flush=True)
 
+    # Root variance cut, inherited by all mode-6 nodes.
+    variance_cut = getattr(self.acqf, "_mode6_variance_cut", None)
+
+    if (mode == 0 and opt_mode == 6 and variance_cut is not None):
+      z = self.X[:-1]
+      s = self.X[-1]
+      mu_expr = (self.b_obj2[:-1] @ z + self.c_obj2)
+      cons.append(variance_cut["tau"] * cp.square(s) <= mu_expr - variance_cut["rhs"])
+
     opt_tol = 1.e-8
     opt_rel_tol = 1.e-8
     for i in range(3):
@@ -3306,6 +3315,28 @@ class GPBoundComputationCommon:
       min_arg = np.argmin(acqf_eval.flatten())
       acqf_U_x = x_points[min_arg]
       acqf_U = acqf_eval[min_arg]
+
+
+    cut_data = getattr(self.acqf, "_mode6_variance_cut", None)
+    if cut_data is not None and acqf_U_x is not None:
+      xx = np.atleast_2d(acqf_U_x)
+      mu_x = float(np.asarray(self.gpsurrogate.mean(xx)).ravel()[0])
+      var_x = float(np.asarray(self.gpsurrogate.variance(xx)).ravel()[0])
+      h_x = mu_x - cut_data["tau"] * var_x
+      violation = cut_data["rhs"] - h_x
+      tol = 1.e-8 * max(1.0, abs(cut_data["rhs"]), abs(h_x))
+      if violation > tol:
+        print(f"MODE6_CUT_WITNESS "
+              f"ntrain={len(self.gamma)} "
+              f"certified={int(cut_data['certified'])} "
+              f"violation={violation:.10e} "
+              f"h_x={h_x:.10e} "
+              f"rhs={cut_data['rhs']:.10e} "
+              f"lcb={float(np.asarray(acqf_U).ravel()[0]):.10e} "
+              f"x={np.asarray(acqf_U_x).tolist()}", flush=True)
+        if cut_data["certified"]:
+          raise RuntimeError("Certified variance cut contradicted by feasible point")
+
     if acqf_L > acqf_U:
       if abs(acqf_U - acqf_L) / abs(acqf_U) < 1.e-4:
         acqf_L = acqf_U - 1.e-8
@@ -3933,9 +3964,252 @@ def _sampled_lcb_variance_hull(mu, var_n, beta_sigma_f):
     lower = float(np.min(mu))
 
   solve_gap = max(0.0, best - lower)
-
   return best, solve_gap, len(hull), best_var
-  
+
+def prepare_mode6_variance_cut(bnb, l, u):
+  """
+  Compute a root variance-cut candidate for the frozen GP.
+  Does not modify the GP or run the acquisition BnB.
+  """
+  t0 = time.perf_counter()
+
+  gp = bnb.gpsurrogate
+  beta = float(bnb.acqf.beta)
+  sigma2 = float(bnb.sigma2)
+
+  if beta <= 0.0 or sigma2 <= 0.0:
+    raise ValueError("Positive beta and sigma2 required")
+
+  m = int(os.environ.get("HIOP_MODE6_INNERHULL_LOG2", "14"))
+  seed = (42 if bnb.random_seed is None else int(bnb.random_seed))
+  sampler = qmc.Sobol(d=len(l), scramble=True, seed=seed)
+  Xs = qmc.scale(sampler.random_base2(m=m), l, u)
+  X = np.vstack([Xs, gp.training_x, np.atleast_2d(0.5 * (l + u)),])
+
+  valid = (np.all(np.isfinite(X), axis=1) & np.all(X >= l, axis=1) & np.all(X <= u, axis=1))
+
+  X = np.unique(X[valid], axis=0)
+
+  # Chunk predictions to limit temporary storage.
+  mu = np.concatenate([np.asarray(gp.mean(X[j:j+1024])).ravel() for j in range(0, len(X), 1024)])
+
+  var = np.concatenate([np.asarray(gp.variance(X[j:j+1024])).ravel() for j in range(0, len(X), 1024)])
+
+  if (not np.all(np.isfinite(mu)) or not np.all(np.isfinite(var)) or np.min(var) < -1.e-9 * sigma2):
+    raise FloatingPointError("Invalid GP predictions")
+
+  var = np.maximum(var, 0.0)
+  var_n = var / sigma2
+
+  L2, solve_gap, nhull, best_var_n = (_sampled_lcb_variance_hull(mu, var_n, beta * np.sqrt(sigma2)))
+
+  if best_var_n <= 1.e-14:
+    raise RuntimeError("Degenerate variance hull")
+
+  tau = beta / (2.0 * np.sqrt(sigma2 * best_var_n))
+  h = mu - tau * var
+  rhs_sample = float(np.min(h))
+  delta = float(os.environ.get("HIOP_MODE6_INNERHULL_DELTA_V", "0.0"))
+  if not np.isfinite(delta) or delta < 0.0:
+    raise ValueError("Invalid variance cut offset")
+
+  lcb = mu - beta * np.sqrt(var)
+  ibest = int(np.argmin(lcb))
+
+  return {"tau": tau, "rhs_sample": rhs_sample, "rhs": rhs_sample - delta,
+          "delta": delta, "L_KN_2_pre": L2, "solve_gap": solve_gap,
+          "U_sample": float(lcb[ibest]), "x_sample": X[ibest].copy(), "nsample": len(X),
+          "certified": False, "sample_time": time.perf_counter() - t0}
+
+def certify_mode6_variance_cut(bnb, l, u, data):
+  """
+  Budget-limited auxiliary BnB for
+
+      min_x mu(x) - tau * variance(x).
+
+  Maintains a complete spatial partition.
+  Uses analytical lower bounds obtained from
+  supporting inequalities of the convex quadratic.
+  """
+  from scipy.optimize import minimize
+  t0 = time.perf_counter()
+  data = dict(data)
+  tau = float(data["tau"])
+  rhs_target = float(data["rhs"])
+  rhs_sample = float(data["rhs_sample"])
+  sm = bnb.gpsurrogate.surrogatesmt
+
+  if sm.options["poly"] != "constant":
+    raise NotImplementedError("Constant trend required")
+
+  if "is_ri" in sm.options and sm.options["is_ri"]:
+    raise NotImplementedError("Reinterpolating GP not supported")
+
+  max_nodes = int(os.environ.get("HIOP_MODE6_INNERHULL_CERT_NODES", "1000"))
+  max_time = float(os.environ.get("HIOP_MODE6_INNERHULL_CERT_TIME", "10.0"))
+  qp_iters = int(os.environ.get("HIOP_MODE6_INNERHULL_CERT_QP_ITERS", "30"))
+  if max_nodes < 1 or max_time <= 0 or qp_iters < 0:
+    raise ValueError("Invalid certification budget")
+
+  C = np.asarray(bnb.C, dtype=float)
+  sigma2 = float(bnb.sigma2)
+
+  gamma = (float(bnb.y_std) * np.asarray(bnb.gamma).ravel())
+  mu0 = float(bnb.y_mean + bnb.y_std * bnb.beta0)
+  a = tau * sigma2
+  ones = np.ones(len(gamma))
+  v = linalg.cho_solve((C, True), ones)
+  denom = float(np.sum(v))
+
+  if not np.isfinite(denom) or denom <= 0.0:
+    raise FloatingPointError("Invalid kriging system")
+
+  # --------------------------------------------------
+  # Ordinary kriging weights at any reference k.
+  # --------------------------------------------------
+
+  def kriging_weights(k):
+    w = linalg.cho_solve((C, True), k)
+    w += ((1.0 - np.sum(w)) / denom) * v
+    # Enforce the constant-trend constraint.
+    w[-1] = 1.0 - np.sum(w[:-1])
+    return w
+
+  def affine_support(k):
+    w = kriging_weights(k)
+    Ctw = C.T @ w
+    quad = float(Ctw @ Ctw)
+    const = mu0 - a * (1.0 + quad)
+    grad = gamma + 2.0 * a * w
+    return const, grad, quad
+
+  # Value and gradient of convex quadratic h(k).
+  def fg(k):
+    const, grad, _ = affine_support(k)
+    return float(const + grad @ k), grad
+
+  # --------------------------------------------------
+  # Validate scaling against an actual GP prediction.
+  # --------------------------------------------------
+
+  xtest = data["x_sample"]
+  kl_test, ku_test = bnb.ker_bounds(xtest, xtest)
+  h_test, _ = fg(0.5 * (kl_test + ku_test))
+
+  gp = bnb.gpsurrogate
+  mu_test = float(np.asarray(gp.mean(np.atleast_2d(xtest))).ravel()[0])
+  var_test = float(np.asarray(gp.variance(np.atleast_2d(xtest))).ravel()[0])
+  h_ref = mu_test - tau * var_test
+  if not np.isclose(h_test, h_ref, rtol=1.e-6, atol=1.e-8):
+    raise RuntimeError("Auxiliary objective does not match GP")
+
+  # --------------------------------------------------
+  # Valid lower bound over a spatial box.
+  # --------------------------------------------------
+
+  def lower_bound(lo, hi):
+
+    kL, kU = bnb.ker_bounds(lo, hi)
+
+    kL = np.asarray(kL).ravel()
+    kU = np.asarray(kU).ravel()
+    k0 = 0.5 * (kL + kU)
+    # Approximately optimize the convex quadratic
+    # over the componentwise kernel box.
+    if qp_iters > 0:
+      opt = minimize(fg, k0, jac=True, method="L-BFGS-B", bounds=list(zip(kL, kU)),
+                     options={"maxiter": qp_iters, "ftol": 1.e-10, "gtol": 1.e-8,},)
+      if (opt.x is not None and np.all(np.isfinite(opt.x))):
+        k0 = np.clip(opt.x, kL, kU)
+
+    # Do NOT use opt.fun as a certified lower bound.
+    # Construct a supporting inequality instead.
+    const, grad, quad = affine_support(k0)
+    kext = np.where(grad >= 0.0, kL, kU)
+    lb = float(const + grad @ kext)
+    pad = 1.e-10 * (1.0 + abs(mu0) + a * (1.0 + quad) + np.sum(np.abs(grad * kext)))
+    lb -= pad
+
+    if not np.isfinite(lb):
+      raise FloatingPointError("Nonfinite auxiliary lower bound")
+    return lb
+
+  # --------------------------------------------------
+  # Independent best-bound spatial BnB.
+  # --------------------------------------------------
+
+  serial = count()
+  heap = []
+  root_lb = lower_bound(l, u)
+  heapq.heappush(heap, (root_lb, next(serial), l.copy(), u.copy()))
+  nodes = 1
+
+  widths = np.maximum(u - l, np.finfo(float).tiny)
+  while nodes + 2 <= max_nodes:
+
+    if time.perf_counter() - t0 >= max_time:
+      break
+
+    # Target has been certified over every leaf.
+    if heap[0][0] >= rhs_target:
+      break
+
+    lb_parent, _, lo, hi = heapq.heappop(heap)
+
+    # Largest relative box width.
+    j = int(np.argmax((hi - lo) / widths))
+    mid = 0.5 * (lo[j] + hi[j])
+
+    if mid <= lo[j] or mid >= hi[j]:
+      heapq.heappush(heap, (lb_parent, next(serial), lo, hi))
+      break
+
+    hi1 = hi.copy()
+    hi1[j] = mid
+
+    lo2 = lo.copy()
+    lo2[j] = mid
+    lb1 = max(lb_parent, lower_bound(lo, hi1))
+    lb2 = max(lb_parent, lower_bound(lo2, hi))
+    heapq.heappush(heap, (lb1, next(serial), lo.copy(), hi1))
+    heapq.heappush(heap, (lb2, next(serial), lo2, hi.copy()))
+
+    nodes += 2
+
+  # All leaves together still cover the root box.
+  global_lb = float(heap[0][0])
+  tol = 1.e-7 * max(1.0, abs(rhs_sample))
+  if global_lb > rhs_sample + tol:
+    raise RuntimeError("Auxiliary lower bound exceeds sampled upper bound")
+
+  reached_target = global_lb >= rhs_target
+
+  # If the requested target was not certified,
+  # use the weaker, actually established lower bound.
+  data["rhs"] = min(rhs_target, global_lb)
+
+  data["certified"] = True
+  data["cert_time"] = time.perf_counter() - t0
+  data["cert_nodes"] = nodes
+  data["cert_root_lb"] = root_lb
+  data["cert_global_lb"] = global_lb
+  data["cert_target_met"] = reached_target
+
+  print(f"MODE6_CUT_CERT "
+        f"boit={bnb.BOit+1} "
+        f"tau={tau:.10e} "
+        f"root_lb={root_lb:.10e} "
+        f"global_lb={global_lb:.10e} "
+        f"rhs_sample={rhs_sample:.10e} "
+        f"rhs_target={rhs_target:.10e} "
+        f"rhs_used={data['rhs']:.10e} "
+        f"delta_eff={rhs_sample-data['rhs']:.10e} "
+        f"target_met={int(reached_target)} "
+        f"nodes={nodes} "
+        f"time={data['cert_time']:.6f}", flush=True)
+
+  return data
+
 def stats_root_lcb_hull(bnb, root_info=None, sobol_log2=10, max_candidates=256):
   """
   Root-level attribution of the LCB relaxation gap.

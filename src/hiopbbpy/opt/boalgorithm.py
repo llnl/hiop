@@ -17,7 +17,8 @@ from ..surrogate_modeling.krg import smt_theta_bounds
 from .acquisition import LCBacquisition, EIacquisition
 from ..problems.problem import Problem
 from ..utils.util import Evaluator, Logger
-from .bnbalgorithm import BnBAlgorithm, AffordableLCBTransfer, select_cv_batch, stats_root_lcb_hull
+from .bnbalgorithm import (BnBAlgorithm, AffordableLCBTransfer, select_cv_batch, stats_root_lcb_hull,
+                           prepare_mode6_variance_cut, certify_mode6_variance_cut)
 from .opt_utils import minimizer_wrapper
 from .optproblem import IpoptProb
 import os
@@ -808,7 +809,39 @@ class BOAlgorithm(BOAlgorithmBase):
         bnb_options = dict(self.solver_options)
         bnb_options["collect_batch_candidates"] = (self.bnb_batch_method == "conditional_variance")
         bnb = BnBAlgorithm(acqf, options=bnb_options, BOit=i)        
-     
+
+        # inner hull instrumentation 
+        cut_mode = os.environ.get("HIOP_MODE6_INNERHULL_RUN", "off").strip().lower()
+        if cut_mode not in ("off", "sample", "cert"):
+          raise ValueError("Unknown inner-hull run mode")
+        cut_data = None
+        if cut_mode != "off":
+          if not isinstance(acqf, LCBacquisition):
+            raise RuntimeError("LCB acquisition required")
+          if bnb.opt_mode != 6:
+            raise RuntimeError("Mode 6 required")
+          if bnb.restart or self.bnb_partition is not None:
+            raise RuntimeError("Disable BnB warmstarting for this experiment")
+          l = np.asarray(self.gpsurrogate.xlimits[:, 0])
+          u = np.asarray(self.gpsurrogate.xlimits[:, 1])
+          cut_data = prepare_mode6_variance_cut(bnb, l, u)
+          if cut_mode == "cert":
+            cut_data = certify_mode6_variance_cut(bnb, l, u, cut_data)
+          # Shared, read-only data for the root and workers.
+          acqf._mode6_variance_cut = cut_data
+          # Also exploit the best sampled LCB point.
+          acqf._mode6_seed_x = cut_data["x_sample"]
+
+          print(f"MODE6_CUT_SETUP boit={i+1} mode={cut_mode} certified={int(cut_data['certified'])} "
+                f"tau={cut_data['tau']:.10e} rhs_sample={cut_data['rhs_sample']:.10e} "
+                f"rhs={cut_data['rhs']:.10e} delta_eff="
+                f"{cut_data['rhs_sample']-cut_data['rhs']:.10e} "
+                f"L_KN_2_pre={cut_data['L_KN_2_pre']:.10e} "
+                f"D_V={cut_data['rhs']-acqf.beta**2/(4*cut_data['tau']):.10e} "
+                f"U_sample={cut_data['U_sample']:.10e} nsample={cut_data['nsample']} "
+                f"sample_time={cut_data['sample_time']:.6f} "
+                f"cert_time={cut_data.get('cert_time', 0.0):.6f}", flush=True)
+        
         # Initialize/warm-start BnB
         restart_transfer = self.bnb_lower_bound_transfer
 
@@ -826,13 +859,66 @@ class BOAlgorithm(BOAlgorithmBase):
           if self.bnb_partition is None:
             root_info = (float(bnb.LLB), getattr(bnb, "_last_lcb_bound_mode", None),)
 
+        #
         # Run BnB optimization normally.
+        #
         best_xopt = bnb.optimize()
         acq_wall_s += perf_counter() - t_acq
 
+        #
+        # potentially re-run BnB -- diagnostics only
+        #
+        main_wall_s = perf_counter() - t_acq
+
+        if cut_data is not None:
+          print(f"MODE6_CUT_RUN boit={i+1} mode={cut_mode} L={bnb.LLB:.10e} U={bnb.LUB:.10e} "
+                f"gap={bnb.final_gap:.10e} nodes={bnb.num_branches} certified={int(bnb.certified)} "
+                f"stop={bnb.stop_reason} bnb_time={bnb.elapsed_bnb_time:.6f} "
+                f"total_time={main_wall_s:.6f}", flush=True)
+
+          if os.environ.get("HIOP_MODE6_INNERHULL_REFERENCE", "0") == "1":
+            t_ref = perf_counter()
+            # Same frozen GP, but no variance cut.
+            ref_acqf = LCBacquisition(self.gpsurrogate, beta=acqf.beta)
+
+            # Give both methods the same sampled incumbent.
+            ref_acqf._mode6_seed_x = (cut_data["x_sample"].copy())
+            ref_options = dict(bnb_options)
+            ref_options.update(bnb_warmstart=False, diagnostics=False, save_data=False, node_evaluator=bnb.node_evaluator,
+                               max_iter=int(os.environ.get("HIOP_MODE6_INNERHULL_REF_MAXITER", str(bnb.max_bnbiter))))
+
+            ref = BnBAlgorithm(ref_acqf, options=ref_options, BOit=i)
+            ref.initialize()
+            ref.optimize()
+
+            ref_wall_s = perf_counter() - t_ref
+            observed_loss = bnb.LUB - ref.LUB
+            loss_lb = max(0.0, bnb.LUB - ref.LUB)
+            loss_ub = bnb.LUB - ref.LLB
+
+            print(f"MODE6_CUT_COMPARE "
+                  f"boit={i+1} "
+                  f"mode={cut_mode} "
+                  f"U_cut={bnb.LUB:.10e} "
+                  f"L_cut={bnb.LLB:.10e} "
+                  f"U_ref={ref.LUB:.10e} "
+                  f"L_ref={ref.LLB:.10e} "
+                  f"observed_loss={observed_loss:.10e} "
+                  f"loss_lb={loss_lb:.10e} "
+                  f"loss_ub={loss_ub:.10e} "
+                  f"nodes_cut={bnb.num_branches} "
+                  f"nodes_ref={ref.num_branches} "
+                  f"time_cut={main_wall_s:.6f} "
+                  f"time_ref={ref_wall_s:.6f} "
+                  f"speedup={ref_wall_s/main_wall_s:.6f} "
+                  f"cert_ref={int(ref.certified)} "
+                  f"stop_cut={bnb.stop_reason} "
+                  f"stop_ref={ref.stop_reason}", flush=True)        
+        
+        
         # Root-level kernel convexification diagnostics.
         # Run before the GP is modified or retrained.
-        if bnb.diagnostics and isinstance(acqf, LCBacquisition):
+        if bnb.diagnostics and isinstance(acqf, LCBacquisition) and cut_data is None:
           print(stats_root_lcb_hull(bnb, root_info=root_info,
                                     sobol_log2=int(os.environ.get("HIOP_DIAG_HULL_LOG2", "10")),
                                     max_candidates=int(os.environ.get("HIOP_DIAG_HULL_CANDIDATES", "256"))),
@@ -893,7 +979,11 @@ class BOAlgorithm(BOAlgorithmBase):
               break
 
         t_batch_select = perf_counter()
-        if self.bnb_batch_method == "conditional_variance":
+        if cut_data is not None and not cut_data["certified"]:
+          if self.batch_size != 1:
+            raise RuntimeError("Use batch size 1 for sampled-cut experiments")
+          x_new = np.atleast_2d(best_xopt)
+        elif self.bnb_batch_method == "conditional_variance":        
           selection_options = dict(self.bnb_batch_options)
           selection_options.setdefault("is_feasible", self.prob.if_feasible)
 
