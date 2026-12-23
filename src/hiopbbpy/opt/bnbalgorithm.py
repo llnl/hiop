@@ -784,6 +784,119 @@ def add_ratio_constraints(cons, ki, kr, lir_min, lir_max):
         if coef > 0.0:
             cons.append(kr >= coef * ki)
 
+def add_mccormick_tanh_constraints(
+    cons, ki, kr, lam_i, lam_r, lir_min, lir_max,
+    ki_min, ki_max, kr_min, kr_max,
+):
+    """
+    Add four linear McCormick-tanh inequalities for
+
+        d = lam_i - lam_r
+        a = (ki + kr) / 2
+        b = ki - kr
+
+        b = a * F(d),  F(d) = 2*tanh(d/2).
+
+    Uses an adaptive secant slope for F and exact extrema
+    of the linearization residual.
+
+    Works with physical or consistently scaled kernels.
+    No auxiliary variables or nonlinear constraints.
+    """
+
+    vals = np.asarray([
+        lir_min, lir_max,
+        ki_min, ki_max, kr_min, kr_max
+    ], dtype=float)
+
+    if not np.all(np.isfinite(vals)):
+        return 0
+
+    dL, dU, kiL, kiU, krL, krU = map(float, vals)
+
+    kiL = max(0.0, kiL)
+    krL = max(0.0, krL)
+
+    if dL > dU or kiL > kiU or krL > krU:
+        return 0
+
+    h = dU - dL
+
+    if not np.isfinite(h):
+        return 0
+
+    # Bounds on the average kernel.
+    aL = max(
+        0.0,
+        np.nextafter(0.5*kiL + 0.5*krL, -np.inf)
+    )
+    aU = np.nextafter(
+        0.5*kiU + 0.5*krU, np.inf
+    )
+
+    if not np.isfinite(aU):
+        return 0
+
+    def F(d):
+        return 2.0 * np.tanh(0.5*d)
+
+    # Box-adaptive secant slope.
+    # Any rho >= 0 is valid; the secant slope is
+    # generally preferable to the fixed slope rho = 1.
+    rho = (
+        float(np.clip(
+            (F(dU) - F(dL)) / h, 0.0, 1.0
+        ))
+        if h > 0.0 else 0.0
+    )
+
+    # Compute extrema of
+    #     R(d) = F(d) - rho*(d-dL).
+    #
+    # Stationarity:
+    #     sech(d/2)^2 = rho.
+
+    pts = [dL, dU]
+
+    if 0.0 < rho < 1.0:
+        ds = 2.0 * np.arccosh(1.0 / np.sqrt(rho))
+
+        pts.extend(
+            v for v in (-ds, ds) if dL < v < dU
+        )
+
+    residual = [
+        F(v) - rho*(v-dL) for v in pts
+    ]
+
+    # Practical outward padding for floating-point errors.
+    pad = 64.0 * np.finfo(float).eps * (
+        1.0 + max(abs(v) for v in residual) + rho*h
+    )
+
+    cL = float(np.nextafter(
+        min(residual) - pad, -np.inf
+    ))
+    cU = float(np.nextafter(
+        max(residual) + pad, np.inf
+    ))
+
+    # Affine expressions, NOT new optimization variables.
+    a = 0.5*(ki + kr)
+    b = ki - kr
+    t = lam_i - lam_r - dL
+
+    # Four linear McCormick-tanh inequalities.
+    cons.extend([
+        b >= cL*a + rho*aL*t,
+        b >= (cL + rho*h)*a + rho*aU*(t-h),
+
+        b <= cU*a + rho*aU*t,
+        b <= (cU + rho*h)*a + rho*aL*(t-h),
+    ])
+
+    return 4
+            
 def add_mccormick_ratio_constraints(
     cons, ki, kr, lam_i, lam_r, lir_min, lir_max,
     ki_min, ki_max, kr_min, kr_max, name=None,
@@ -1877,6 +1990,85 @@ def mode6_fullmoment_constraints(owner, l, u, zetavar, loss_shift_var, loss_offs
 
   return mom_cons, var_cons, M
 
+def add_sampled_innerhull_constraints(owner, data):
+  """
+  Construct objective-specific cuts using sampled inner hulls.
+
+  IMPORTANT: These constraints are not certified over the
+  continuous spatial domain. Diagnostic use only.
+
+  Coordinates:
+      z = C^{-1} k
+      s = posterior standard deviation in original output units
+  """
+
+  z = owner.X[:-1]
+  s = owner.X[-1]
+
+  mu_expr = (owner.b_obj2[:-1] @ z + owner.c_obj2)
+  g_z = data["g_z"]
+  tau = data["tau"]
+
+  # Kernel-hull supporting inequality.
+  cutK = (g_z @ z >= data["rhsK"])
+  # Joint kernel-variance supporting inequality.
+  cutV = (tau * cp.square(s) <= mu_expr - data["rhsV"])
+
+  return cutK, cutV
+
+def mode6_sampled_innerhull_probe(owner, prob0, data):
+  """
+  Compare four relaxations of the same frozen GP:
+
+      L0  : baseline
+      LK  : kernel cut
+      LV  : variance cut
+      LKV : both cuts
+
+  Only called on a disposable diagnostic branching_wrapper.
+  Does not return any strengthened bound to the BnB search.
+  """
+
+  L0 = float(prob0.value)
+
+  cutK, cutV = add_sampled_innerhull_constraints(owner, data)
+  result = {"L0": L0, "status0": str(prob0.status),}
+
+  # Measure violations at the baseline relaxation optimizer.
+  X0 = np.asarray(owner.X.value, dtype=float).ravel()
+  z0 = X0[:-1]
+  s0 = float(X0[-1])
+
+  mu0 = float(owner.b_obj2[:-1] @ z0 + owner.c_obj2)
+  result["violK"] = max(0.0, float(data["rhsK"] - data["g_z"] @ z0))
+  result["violV"] = max(0.0, float(data["tau"] * s0**2 - mu0 + data["rhsV"]))
+
+  baseline_cons = list(prob0.constraints)
+  experiments = [("K",  [cutK]), ("V",  [cutV]), ("KV", [cutK, cutV]),]
+
+  for name, cuts in experiments:
+    t0 = time.perf_counter()
+
+    result["L" + name] = np.nan
+    result["status" + name] = "not_run"
+
+    try:
+      problem = cp.Problem(prob0.objective, baseline_cons + cuts)
+      value = problem.solve(solver=cp.CLARABEL, canon_backend=cp.CPP_CANON_BACKEND, verbose=False, warm_start=False,
+                            tol_gap_abs=1.e-8, tol_gap_rel=1.e-8, tol_feas=1.e-8, max_iter=300, max_threads=1,)
+      result["status" + name] = str(problem.status)
+
+      if (problem.status == cp.OPTIMAL and value is not None and np.isfinite(value)):
+        result["L" + name] = float(value)
+
+    except Exception as exc:
+      result["status" + name] = type(exc).__name__
+    finally:
+      result["time" + name] = (time.perf_counter() - t0)
+    result["gain" + name] = (result["L" + name] - L0)
+
+  return result
+
 def mode6_fullmoment_probe(owner, prob0, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU):
   """Compare full moment relaxations at the root.
 
@@ -2501,7 +2693,7 @@ class GPBoundComputationCommon:
 
           deltaL, deltaU = mode6_scaled_logratio_bounds(self, l, u, pairs, scale_shift)
 
-          c1 = 1
+          c1 = float(os.environ.get("HIOP_MODE6_LINEAR_RATIO_C1", "1"))
           rows, self._mode6_ratio_stats = select_mode6_ratio_rows(pairs=pairs, deltaL=deltaL, deltaU=deltaU,
                                                                   zetaL=zetaL, zetaU=zetaU, importance=Ai,
                                                                   max_pairs=int(c1 * ntrain), log_tol=1.e-10,
@@ -2520,7 +2712,7 @@ class GPBoundComputationCommon:
           # Optional scaled kernel-product convexifications.
           # ----------------------------------------------------
           product_mode = os.environ.get("HIOP_MODE6_PRODUCTS", "off").strip().lower()
-          if product_mode not in ("off", "simple", "ratio_informed", "mccormick", "mccormick_ratio", "all"):
+          if product_mode not in ("off", "simple", "ratio_informed", "mccormick", "mccormick_ratio", "mccormick_tanh", "all"):
             raise ValueError(f"Unknown product mode: {product_mode}")
 
           product_start = len(cons)
@@ -2530,6 +2722,7 @@ class GPBoundComputationCommon:
             use_ratio_informed = product_mode in ("ratio_informed", "all")
             use_mccormick_ratio = product_mode in ("mccormick_ratio", "all")
             use_mccormick = product_mode in ("mccormick", "all")
+            use_mccormick_tanh = product_mode in ("mccormick_tanh", "all")
             # Product-pair budget, independent of the ratio budget.
             max_product_pairs = max(0, int(os.environ.get("HIOP_MODE6_PRODUCT_MAX_PAIRS", str(ntrain))))
             # Reuse existing LCB importance scores.
@@ -2539,7 +2732,8 @@ class GPBoundComputationCommon:
             product_pairs = pairs[selected]
 
             # Bounds on log(zeta_i * zeta_r).
-            sigmaL, sigmaU = mode6_scaled_logproduct_bounds(self, l, u, product_pairs, scale_shift)
+            if product_mode != "mccormick_tanh":
+              sigmaL, sigmaU = mode6_scaled_logproduct_bounds(self, l, u, product_pairs, scale_shift)
 
             # Shifted log-kernel expressions.
             # log(zeta_i) = lambda_i + scale_shift[i].
@@ -2557,6 +2751,16 @@ class GPBoundComputationCommon:
             for j, pair_index in enumerate(selected):
               i, r = map(int, pairs[pair_index])
 
+              # Four linear McCormick-tanh cuts.
+              if use_mccormick_tanh:
+                add_mccormick_tanh_constraints(cons, zetavar[i], zetavar[r], scaled_lamvar[i], scaled_lamvar[r],
+                                               float(deltaL[pair_index]), float(deltaU[pair_index]), float(zetaL[i]),
+                                               float(zetaU[i]), float(zetaL[r]), float(zetaU[r]),)
+
+              # No sum/product bounds needed in tanh-only mode.
+              if product_mode == "mccormick_tanh":
+                continue
+              
               sirL = float(sigmaL[j])
               sirU = float(sigmaU[j])
 
@@ -2656,6 +2860,16 @@ class GPBoundComputationCommon:
           if opt_mode == 6 and prob.status == cp.OPTIMAL:
             acqf_L, prob = mode6_pairvar_resolve(self, prob, cons, l, u, zetavar, loss_shift_var, loss_offset,
                                                  scale_shift, kscale, opt_tol, opt_rel_tol, max_iters,)
+            # Sampled inner-hull diagnostic.
+            # Enabled only on the disposable root worker.
+            innerhull_data = getattr(self, "_innerhull_probe_data", None)
+
+            if innerhull_data is not None:
+              self._innerhull_probe_result = (mode6_sampled_innerhull_probe(self, prob, innerhull_data))
+              # Return the original relaxation value.
+              # This worker is diagnostic-only.
+              return acqf_L, diagnostics_output
+            
             mode6_fullmoment_probe(self, prob, l, u, zetavar, loss_shift_var, loss_offset, scale_shift, kscale, zetaL, zetaU,)
 
           if self.diagnostics and opt_mode==6:
@@ -3720,7 +3934,7 @@ def _sampled_lcb_variance_hull(mu, var_n, beta_sigma_f):
 
   solve_gap = max(0.0, best - lower)
 
-  return best, solve_gap, len(hull)
+  return best, solve_gap, len(hull), best_var
   
 def stats_root_lcb_hull(bnb, root_info=None, sobol_log2=10, max_candidates=256):
   """
@@ -4053,12 +4267,133 @@ def stats_root_lcb_hull(bnb, root_info=None, sobol_log2=10, max_candidates=256):
     # -----------------------------------------------------------
     # 6b. Optimal-value decomposition of sampled joint hull gap.
     # -----------------------------------------------------------
-    L_KN_2, solve_gap_2, nhull = _sampled_lcb_variance_hull(mu, var_n, beta * sigma_f,)
+    L_KN_2, solve_gap_2, nhull, best_var_n = _sampled_lcb_variance_hull(mu, var_n, beta * sigma_f)
 
     record["L_KN_2"] = L_KN_2
     record["sampled_2_solve_gap"] = solve_gap_2
     record["sampled_2_nhull"] = nhull
 
+
+    # -----------------------------------------------------------
+    # Objective-specific sampled inner-hull cut experiment.
+    # Diagnostic only: no certified bounds are modified.
+    # -----------------------------------------------------------
+    if (bnb.opt_mode == 6 and os.environ.get("HIOP_MODE6_INNERHULL_PROBE", "0") == "1"):
+      try:
+        if qbar_n <= 1.e-14:
+          raise RuntimeError("Degenerate kernel hull variance")
+        if best_var_n <= 1.e-14:
+          raise RuntimeError("Degenerate second-moment hull variance")
+
+        # -------------------------------------------------------
+        # 1. Kernel cut.
+        # -------------------------------------------------------
+
+        # Optimal whitened kernel vector of L_KN.
+        zbar = W @ a
+        # Gradient of normalized posterior variance.
+        grad_q = (bnb.A_obj @ zbar + np.asarray(bnb.b_obj).ravel())
+        # Gradient of the physical posterior mean.
+        grad_mu = np.asarray(bnb.b_obj2[:-1]).ravel()
+        # Gradient of the lifted LCB objective.
+        g_z = (grad_mu - beta * sigma_f / (2.0 * np.sqrt(qbar_n)) * grad_q)
+        # Sampled supporting value.
+        rhsK_sample = float(np.min(g_z @ W))
+
+        # -------------------------------------------------------
+        # 2. Joint kernel-variance cut.
+        # -------------------------------------------------------
+        # Convert normalized variance to physical variance.
+        best_var = sigma2 * best_var_n
+        tau = beta / (2.0 * np.sqrt(best_var))
+        var_phys = sigma2 * var_n
+        rhsV_sample = float(np.min(mu - tau * var_phys))
+
+        # -------------------------------------------------------
+        # 3. Optional offsets for sensitivity experiments.
+        # Zero by default: use the sampled RHS exactly.
+        # -------------------------------------------------------
+        deltaK = float(os.environ.get("HIOP_MODE6_INNERHULL_DELTA_K", "0.0"))
+        deltaV = float(os.environ.get("HIOP_MODE6_INNERHULL_DELTA_V", "0.0"))
+        if (not np.all(np.isfinite([deltaK, deltaV])) or min(deltaK, deltaV) < 0.0):
+          raise ValueError("Invalid inner-hull offsets")
+
+        rhsK = rhsK_sample - deltaK
+        rhsV = rhsV_sample - deltaV
+
+        data = {"g_z": g_z, "tau": tau, "rhsK": rhsK, "rhsV": rhsV,}
+
+        # -------------------------------------------------------
+        # 4. Independent root worker for the same frozen GP.
+        # -------------------------------------------------------
+        probe_worker = branching_wrapper(bnb.acqf, opt_mode=6,
+                                         nearest_neighbor_pairs=(bnb.nearest_neighbor_pairs),
+                                         pairs_dist=bnb.pairs_dist, random_seed=bnb.random_seed, diagnostics=False,)
+
+        probe_worker._innerhull_probe_data = data
+        probe_worker.compute_acqf_bounds(l, u, skip_UB=True)
+        result = getattr(probe_worker, "_innerhull_probe_result", None)
+
+        if result is None:
+          raise RuntimeError("Mode-6 inner-hull probe did not execute")
+
+        # -------------------------------------------------------
+        # 5. Analytical predictions for the strengthened bounds.
+        # -------------------------------------------------------
+        DK = float(L_KN + rhsK - g_z @ zbar)
+        DV = float(rhsV - beta**2 / (4.0 * tau))
+
+        L0 = result["L0"]
+        LK = result["LK"]
+        LV = result["LV"]
+        LKV = result["LKV"]
+
+        gapK = L_KN - L0
+        gapKV = L_KN_2 - L0
+
+        recoverK = ((LK - L0) / gapK if gapK > 1.e-8 else np.nan)
+        recoverV = ((LV - L0) / gapKV if gapKV > 1.e-8 else np.nan)
+
+        # -------------------------------------------------------
+        # 6. Logging.
+        # -------------------------------------------------------
+
+        print(
+            f"MODE6_INNERHULL "
+            f"boit={int(bnb.BOit)+1} "
+            f"ntrain={len(bnb.gamma)} "
+            f"nsample={N} "
+            f"L0={L0:.10e} "
+            f"LK={LK:.10e} "
+            f"LV={LV:.10e} "
+            f"LKV={LKV:.10e} "
+            f"L_KN={L_KN:.10e} "
+            f"L_KN_2={L_KN_2:.10e} "
+            f"DK={DK:.10e} "
+            f"DV={DV:.10e} "
+            f"gainK={result['gainK']:.10e} "
+            f"gainV={result['gainV']:.10e} "
+            f"gainKV={result['gainKV']:.10e} "
+            f"recoverK={recoverK:.8e} "
+            f"recoverV={recoverV:.8e} "
+            f"violK={result['violK']:.8e} "
+            f"violV={result['violV']:.8e} "
+            f"deltaK={deltaK:.8e} "
+            f"deltaV={deltaV:.8e} "
+            f"tau={tau:.8e} "
+            f"statusK={result['statusK']} "
+            f"statusV={result['statusV']} "
+            f"statusKV={result['statusKV']} "
+            f"timeK={result['timeK']:.6e} "
+            f"timeV={result['timeV']:.6e} "
+            f"timeKV={result['timeKV']:.6e}",
+            flush=True
+        )
+
+      except Exception as exc:
+        print(f"MODE6_INNERHULL_FAILED " f"boit={int(bnb.BOit)+1} " f"error={type(exc).__name__}:{exc}", flush=True)
+
+    
     # Optimal-value improvements from convexifying the quadratic
     # variance and subsequently the square root.
     delta_quad = L_KN_2 - L_KN
